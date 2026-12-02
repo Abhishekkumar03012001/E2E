@@ -1,1 +1,26 @@
-Weighted AFC Property	Direct Aerial, IA Aerial LLMR, OAS 2.0, Umbrella using Python and SAS. Completed 35+ scenarios.
+Dim path As String
+Dim FileName As String
+
+path = ff & "\"
+
+MsgBox "Folder Path: " & path
+
+FileName = Dir(path & "*.xlsx")
+
+If FileName = "" Then
+    MsgBox "No XLSX files found in this folder!"
+    Exit Sub
+End If
+
+Do While FileName <> ""
+
+    MsgBox "Opening: " & path & FileName
+
+    With Workbooks.Open(Filename:=path & FileName, ReadOnly:=True)
+        .Worksheets(1).Copy After:=ThisWorkbook.Sheets(ThisWorkbook.Sheets.Count)
+        .Close False
+    End With
+
+    FileName = Dir()
+
+Loop
