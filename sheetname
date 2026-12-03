@@ -1,14 +1,15 @@
-Hi,
+results_2 = pd.DataFrame(results_2)
 
-Good morning!
+if not results_2.empty:
 
-We have completed the Ratabase QC for WA OAS 2.0, and everything looks good in the report.
+    results_2.columns = results_2.columns.str.strip()
 
-We would like to highlight that the R_P_ResType sheet has been flagged for manual validation, as some values are rounded off in Ratabase but not in the Config.
-
-The QC report has been attached to this email for your review.
-
-Please let us know if you have any questions or require any further clarification.
-
-Regards,
-Abhishek Kumar
+    results_2 = pd.DataFrame({
+        'Config Tab Name': results_2["Config Tab name"],
+        'Ratabase Tab Name': results_2["Ratabase Name"],
+        'Result': results_2["Mapping Status"],
+        'Config Unmatched Rows': 'N/A - ConstantTable Data',
+        'Ratabase Unmatched Rows': 'N/A - ConstantTable Data',
+        'Column Mismatch': 'N/A',
+        'Analyst Comments': 'N/A'
+    })
