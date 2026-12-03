@@ -1,15 +1,24 @@
-results_2 = pd.DataFrame(results_2)
+Hi Ash,
 
-if not results_2.empty:
+Good morning!
 
-    results_2.columns = results_2.columns.str.strip()
+We have completed the **Ratabase QC** for the following states: **AZ, IN, TX, CO, MO, IL, and WI.**
 
-    results_2 = pd.DataFrame({
-        'Config Tab Name': results_2["Config Tab name"],
-        'Ratabase Tab Name': results_2["Ratabase Name"],
-        'Result': results_2["Mapping Status"],
-        'Config Unmatched Rows': 'N/A - ConstantTable Data',
-        'Ratabase Unmatched Rows': 'N/A - ConstantTable Data',
-        'Column Mismatch': 'N/A',
-        'Analyst Comments': 'N/A'
-    })
+Overall, everything looks good, except for a few observations that I would like to highlight:
+
+1. **Minimum Premium Base Rate Table:** We have used the C73 tab of the config file to validate the Minimum Premium Base Rate Table in Ratabase.
+
+2. **IN – Company NAIC:** The company code for AEIC is mentioned in the R_Z_PM_Reinvoke, R_Z_Original_RSF, and R_Z_Cap_Rolloff tabs of the config. Could you please confirm whether this is correct or if any additional QC is required for this variable?
+
+3. **IN – PM Cap Rolloff:** The factors are matching; however, the variable levels in the Term Counter / Rate Stabilization Year Count column differ between the config (2 to 10 and 9999) and the Ratabase export (1 to 9 and 9999).
+
+4. **IN – Missing Files:** The requirements specifically mention New Teen Discount, Rate Stabilization, Minimum Premium, and Multi-policy Discount. However, we could not find the corresponding files for New Teen Discount and Multi-policy Discount.
+
+I am sharing the link to all the QC reports below:
+
+**Reports Link:** [Insert Link]
+
+Please feel free to reach out in case of any questions or clarifications.
+
+Regards,  
+Abhishek Kumar
