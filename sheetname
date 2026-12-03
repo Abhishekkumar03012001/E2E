@@ -4,7 +4,7 @@ Good morning!
 
 We have completed the **Ratabase QC** for the following states: **AZ, IN, TX, CO, MO, IL, and WI.**
 
-Overall, everything looks good, except for a few observations that I would like to highlight:
+Overall, everything looks good, except for a few observations that we would like to highlight:
 
 1. **Minimum Premium Base Rate Table:** We have used the C73 tab of the config file to validate the Minimum Premium Base Rate Table in Ratabase.
 
@@ -13,11 +13,11 @@ Overall, everything looks good, except for a few observations that I would like 
    - **PM Cap Rolloff:** The factors are matching; however, the variable levels in the Term Counter / Rate Stabilization Year Count column differ between the config (2 to 10 and 9999) and the Ratabase export (1 to 9 and 9999).
    - **Missing Files:** The requirements specifically mention New Teen Discount, Rate Stabilization, Minimum Premium, and Multi-policy Discount. However, we could not find the corresponding files for New Teen Discount and Multi-policy Discount.
 
-I am sharing the link to all the QC reports below:
+Please find the links to all the QC reports below for your review:
 
 **Reports Link:** [Insert Link]
 
-Please feel free to reach out in case of any questions or clarifications.
+Please let us know if you have any questions or require any further clarification.
 
 Regards,  
 Abhishek Kumar
