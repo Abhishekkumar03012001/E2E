@@ -1,68 +1,387 @@
-'==========================================================================
-'  Paste this into the code window of a UserForm named  frmCompliance
-'
-'  Controls needed on the form (set the (Name) property in the F4 window):
-'     txtTemplate   (TextBox)        cmdTemplate   (CommandButton)  "Browse..."
-'     txtRater1     (TextBox)        cmdRater1     (CommandButton)  "Browse..."
-'     txtRater2     (TextBox)        cmdRater2     (CommandButton)  "Browse..."
-'     cmdRun        (CommandButton)  "Run"
-'  Optional:  cmdClose (CommandButton) "Close", and Labels for each row.
-'==========================================================================
 Option Explicit
 
-Private Sub UserForm_Initialize()
-    Me.Caption = "Fill Compliance Examples"
-    cmdRun.Enabled = False
+'==========================================================================
+'  Fill "ID Credit Model Compliance Examples" template from Manual Rater(s)
+'  - Rater #1 -> Example 1, Rater #2 (optional) -> Example 2
+'  - Searches sheets: Policy, Property&Location, Insured, Losses, Coverage
+'  - Case-insensitive; "NA" when not found; skip-list rows left untouched
+'  - Saves the template as a new file with date & time in the name
+'
+'  Entry points (assign either to a button):
+'     ShowComplianceForm      -> opens the form (frmCompliance)
+'     FillComplianceExamples  -> file pickers, no form
+'==========================================================================
+
+Private Const NOT_FOUND As String = "NA"
+Private Const MAX_RIGHT As Long = 2          'cells/boxes to the right of a label to check for its value
+Private Const CHECK_BELOW As Boolean = True  'if nothing to the right, check the cell directly below
+Private Const SECTION_ROWS As Long = 10      'rows under a section header to search (e.g. "Multi Policy Discounts")
+Private Const SECTION_COLS As Long = 15      'columns to the right of a section header to search
+
+Private Function RaterSheets() As Variant
+    RaterSheets = Array("Policy", "Property&Location", "Insured", "Losses", "Coverage")
+End Function
+
+'Template rows that must NOT be filled (left exactly as they are)
+Private Function SkipList() As Variant
+    SkipList = Array("Premium for Worst Credit (150)", _
+                     "Premium for Best Credit (950)", _
+                     "Premium for Worst Credit / 2")
+End Function
+
+'--------------------------------------------------------------------------
+' ALIASES - used only when the original template name is not found.
+'   "Rater Label"                -> label anywhere in the 5 sheets
+'   "Section Header >> Label"    -> label that sits under that section header
+'   Several alternatives separated by "|"  (tried left to right)
+'   Everything is case-insensitive.
+'--------------------------------------------------------------------------
+Private Function BuildAliases() As Object
+    Dim d As Object: Set d = CreateObject("Scripting.Dictionary")
+
+    AddAlias d, "Billing Frequency", _
+        "Preferred Billing Method >> Frequency|Preferred Biling Method >> Frequency"
+    AddAlias d, "Coverage B Change from Base", "Coverage B"
+    AddAlias d, "Coverage C Change from Base", "Coverage C"
+    AddAlias d, "Coverage D Change from Base", "Coverage D"
+    AddAlias d, "Fire Station Drive Distance", _
+        "Drive Distance to Fire Station (Vendor - must have number)|Drive Distance to Fire Station"
+    AddAlias d, "Late Payments", "Number of Late Payments"
+    AddAlias d, "Length Current Residence", "Length of Residence"
+    AddAlias d, "Multi Policy Discount Auto", _
+        "Multi Policy Discounts >> Auto|Multi Policy Discount >> Auto"
+    AddAlias d, "Multi Policy Discount PLP", _
+        "Multi Policy Discounts >> PLP|Multi Policy Discount >> PLP"
+    AddAlias d, "Number of Baths", "Number of Full or 3/4 Baths"
+    AddAlias d, "Number of Sq. Ft.", "Number of Sq. Ft|Number of Sq Ft"
+
+    Set BuildAliases = d
+End Function
+
+Private Sub AddAlias(d As Object, templateLabel As String, raterLabels As String)
+    d(Norm(templateLabel)) = raterLabels
 End Sub
 
-'---------------- Browse buttons ----------------
-Private Sub cmdTemplate_Click()
-    Dim p As String
-    p = PickFile("Select the COMPLIANCE EXAMPLE TEMPLATE")
-    If p <> "" Then txtTemplate.Text = p
+'=========================== ENTRY POINTS =================================
+Public Sub ShowComplianceForm()
+    frmCompliance.Show
 End Sub
 
-Private Sub cmdRater1_Click()
-    Dim p As String
-    p = PickFile("Select MANUAL RATER file #1  (fills Example 1)")
-    If p <> "" Then txtRater1.Text = p
+Public Sub FillComplianceExamples()
+    Dim tplPath As String, r1Path As String, r2Path As String
+    tplPath = PickFile("Select the COMPLIANCE EXAMPLE TEMPLATE")
+    If tplPath = "" Then Exit Sub
+    r1Path = PickFile("Select MANUAL RATER file #1  (fills Example 1)")
+    If r1Path = "" Then Exit Sub
+    r2Path = PickFile("Select MANUAL RATER file #2  (fills Example 2)  -  Cancel if you only have one")
+    MsgBox RunCompliance(tplPath, r1Path, r2Path), vbInformation, "Compliance Examples"
 End Sub
 
-Private Sub cmdRater2_Click()
-    Dim p As String
-    p = PickFile("Select MANUAL RATER file #2  (fills Example 2)")
-    If p <> "" Then txtRater2.Text = p
-End Sub
+'Main routine - returns a summary message. Called by the form and by FillComplianceExamples.
+Public Function RunCompliance(ByVal tplPath As String, ByVal r1Path As String, _
+                              Optional ByVal r2Path As String = "") As String
+    Dim wbT As Workbook, wsT As Worksheet
+    Dim secOld As Long, msg As String
 
-'---------------- Enable Run only when Template + Rater 1 are valid files ----------------
-Private Sub txtTemplate_Change(): UpdateRunState: End Sub
-Private Sub txtRater1_Change(): UpdateRunState: End Sub
-Private Sub txtRater2_Change(): UpdateRunState: End Sub
+    If Not FileExists(tplPath) Then RunCompliance = "Template file not found:" & vbCrLf & tplPath: Exit Function
+    If Not FileExists(r1Path) Then RunCompliance = "Manual Rater #1 not found:" & vbCrLf & r1Path: Exit Function
+    If Len(Trim$(r2Path)) > 0 And Not FileExists(r2Path) Then
+        RunCompliance = "Manual Rater #2 not found:" & vbCrLf & r2Path: Exit Function
+    End If
 
-Private Sub UpdateRunState()
-    Dim ok As Boolean
-    ok = FileExists(txtTemplate.Text) And FileExists(txtRater1.Text)
-    'Rater 2 is optional, but if something is typed there it must be a real file
-    If Len(Trim$(txtRater2.Text)) > 0 Then ok = ok And FileExists(txtRater2.Text)
-    cmdRun.Enabled = ok
-End Sub
+    secOld = Application.AutomationSecurity
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    Application.EnableEvents = False
+    Application.AutomationSecurity = msoAutomationSecurityForceDisable  'don't run the Raters' macros
+    On Error GoTo Fail
 
-'---------------- Run ----------------
-Private Sub cmdRun_Click()
-    Dim msg As String
-    If Not cmdRun.Enabled Then Exit Sub
+    Set wbT = Workbooks.Open(tplPath)
+    Set wsT = wbT.Worksheets(1)
 
-    cmdRun.Enabled = False
-    Me.MousePointer = fmMousePointerHourGlass
-    DoEvents
+    msg = FillOne(wsT, "Example 1", r1Path)
+    If Len(Trim$(r2Path)) > 0 Then msg = msg & vbCrLf & FillOne(wsT, "Example 2", r2Path)
 
-    msg = RunCompliance(txtTemplate.Text, txtRater1.Text, txtRater2.Text)
+    msg = msg & vbCrLf & vbCrLf & "Saved as:" & vbCrLf & SaveWithTimestamp(wbT)
 
-    Me.MousePointer = fmMousePointerDefault
-    MsgBox msg, vbInformation, "Compliance Examples"
-    Unload Me
-End Sub
+Done:
+    Application.AutomationSecurity = secOld
+    Application.EnableEvents = True
+    Application.DisplayAlerts = True
+    Application.ScreenUpdating = True
+    If Not wbT Is Nothing Then wbT.Activate
+    RunCompliance = msg
+    Exit Function
+Fail:
+    msg = "Error: " & Err.Description
+    Resume Done
+End Function
 
-Private Sub cmdClose_Click()
-    Unload Me
-End Sub
+'Save As <original name>_yyyy-mm-dd_hh-mm-ss.<ext> in the template's folder
+Private Function SaveWithTimestamp(wb As Workbook) As String
+    Dim baseName As String, ext As String, p As Long, newPath As String
+    p = InStrRev(wb.Name, ".")
+    If p > 0 Then
+        baseName = Left$(wb.Name, p - 1): ext = Mid$(wb.Name, p)
+    Else
+        baseName = wb.Name: ext = ".xlsx"
+    End If
+    newPath = wb.Path & Application.PathSeparator & baseName & "_" & _
+              Format(Now, "yyyy-mm-dd_hh-nn-ss") & ext
+    wb.SaveAs Filename:=newPath, FileFormat:=wb.FileFormat
+    SaveWithTimestamp = newPath
+End Function
+
+'=================== Fill one Example block from one Rater =================
+Private Function FillOne(wsT As Worksheet, exampleHeader As String, raterPath As String) As String
+    Dim hdr As Range, critCol As Long, c As Long, r As Long, lastRow As Long
+    Dim wbR As Workbook, idx As Object, aliases As Object
+    Dim crit As String, v As String, tgt As Range
+    Dim nFound As Long, nNA As Long, nSkip As Long
+    Dim errNum As Long, errDesc As String
+
+    On Error GoTo CloseRater
+
+    Set hdr = wsT.UsedRange.Find(What:=exampleHeader, LookIn:=xlValues, LookAt:=xlWhole, MatchCase:=False)
+    If hdr Is Nothing Then
+        FillOne = exampleHeader & ": header not found in template."
+        Exit Function
+    End If
+
+    For c = hdr.Column + 1 To hdr.Column + 12
+        If Norm(wsT.Cells(hdr.Row, c).Text) = "customer criteria" Then critCol = c: Exit For
+    Next c
+    If critCol = 0 Then critCol = hdr.MergeArea.Column + hdr.MergeArea.Columns.Count
+
+    Set wbR = Workbooks.Open(Filename:=raterPath, UpdateLinks:=0, ReadOnly:=True)
+    Set idx = BuildIndex(wbR)
+    Set aliases = BuildAliases()
+
+    lastRow = wsT.Cells(wsT.Rows.Count, hdr.Column).End(xlUp).Row
+    For r = hdr.Row + 1 To lastRow
+        crit = Trim$(wsT.Cells(r, hdr.Column).Text)
+        If LCase$(crit) Like "example*" Then Exit For
+        If crit <> "" Then
+            If IsSkipped(crit) Then
+                nSkip = nSkip + 1
+            Else
+                v = LookupValue(crit, idx, aliases)
+                If v = "" Then
+                    v = NOT_FOUND: nNA = nNA + 1
+                Else
+                    nFound = nFound + 1
+                End If
+                Set tgt = wsT.Cells(r, critCol)
+                If tgt.MergeCells Then Set tgt = tgt.MergeArea.Cells(1, 1)
+                tgt.NumberFormat = "@"
+                tgt.Value = v
+            End If
+        End If
+    Next r
+
+    FillOne = exampleHeader & " <- " & Dir(raterPath) & " : " & nFound & " found, " & _
+              nNA & " NA, " & nSkip & " skipped"
+
+CloseRater:
+    errNum = Err.Number: errDesc = Err.Description
+    On Error Resume Next
+    If Not wbR Is Nothing Then wbR.Close SaveChanges:=False
+    On Error GoTo 0
+    If errNum <> 0 Then Err.Raise errNum, , exampleHeader & ": " & errDesc
+End Function
+
+Private Function IsSkipped(crit As String) As Boolean
+    Dim s As Variant
+    For Each s In SkipList()
+        If Norm(CStr(s)) = Norm(crit) Then IsSkipped = True: Exit Function
+    Next s
+End Function
+
+'============ Index every text cell in the 5 Rater sheets =================
+Private Function BuildIndex(wb As Workbook) As Object
+    Dim idx As Object: Set idx = CreateObject("Scripting.Dictionary")
+    Dim sName As Variant, ws As Worksheet, ur As Range, arr As Variant
+    Dim r As Long, c As Long, k As String
+
+    For Each sName In RaterSheets()
+        For Each ws In wb.Worksheets
+            If Norm(ws.Name) = Norm(CStr(sName)) Then
+                Set ur = ws.UsedRange
+                If ur.Cells.CountLarge = 1 Then
+                    ReDim arr(1 To 1, 1 To 1): arr(1, 1) = ur.Value2
+                Else
+                    arr = ur.Value2
+                End If
+                For r = 1 To UBound(arr, 1)
+                    For c = 1 To UBound(arr, 2)
+                        If VarType(arr(r, c)) = vbString Then
+                            k = Norm(CStr(arr(r, c)))
+                            If Len(k) > 0 Then
+                                If Not idx.Exists(k) Then idx.Add k, ur.Cells(r, c)
+                            End If
+                        End If
+                    Next c
+                Next r
+            End If
+        Next ws
+    Next sName
+    Set BuildIndex = idx
+End Function
+
+'================ Find a criterion's value in the Rater ===================
+'Order: 1) original template name  2) aliases (in the order written)
+Private Function LookupValue(crit As String, idx As Object, aliases As Object) As String
+    Dim key As String, a As Variant, parts() As String, v As String
+
+    key = Norm(crit)
+    v = FindByLabel(key, idx)
+    If v <> "" Then LookupValue = v: Exit Function
+
+    If aliases.Exists(key) Then
+        For Each a In Split(aliases(key), "|")
+            a = Trim$(CStr(a))
+            If Len(a) > 0 Then
+                If InStr(a, ">>") > 0 Then
+                    parts = Split(a, ">>")
+                    v = FindInSection(Norm(parts(0)), Norm(parts(1)), idx)
+                Else
+                    v = FindByLabel(Norm(CStr(a)), idx)
+                End If
+                If v <> "" Then LookupValue = v: Exit Function
+            End If
+        Next a
+    End If
+    LookupValue = ""
+End Function
+
+'Exact label match first, then labels that start with the text (e.g. "Hail" -> "Hail(Hail_pred_leveled)")
+Private Function FindByLabel(key As String, idx As Object) As String
+    Dim k As Variant, v As String
+    If idx.Exists(key) Then
+        v = ValueNextTo(idx(key), idx)
+        If v <> "" Then FindByLabel = v: Exit Function
+    End If
+    For Each k In idx.Keys
+        If StartsWithLabel(CStr(k), key) Then
+            v = ValueNextTo(idx(k), idx)
+            If v <> "" Then FindByLabel = v: Exit Function
+        End If
+    Next k
+End Function
+
+'Cell of a label (exact, else first "starts with" match)
+Private Function FindLabelCell(key As String, idx As Object) As Range
+    Dim k As Variant
+    If idx.Exists(key) Then Set FindLabelCell = idx(key): Exit Function
+    For Each k In idx.Keys
+        If StartsWithLabel(CStr(k), key) Then Set FindLabelCell = idx(k): Exit Function
+    Next k
+End Function
+
+'Find a label that sits under a section header, then return its value
+Private Function FindInSection(secKey As String, lblKey As String, idx As Object) As String
+    Dim hdr As Range, ws As Worksheet, cell As Range
+    Dim r As Long, c As Long, c1 As Long, c2 As Long, t As String, v As String
+
+    Set hdr = FindLabelCell(secKey, idx)
+    If hdr Is Nothing Then Exit Function
+    Set ws = hdr.Worksheet
+
+    c1 = hdr.Column - 1: If c1 < 1 Then c1 = 1
+    c2 = hdr.Column + SECTION_COLS: If c2 > ws.Columns.Count Then c2 = ws.Columns.Count
+
+    For r = hdr.Row To hdr.Row + SECTION_ROWS
+        For c = c1 To c2
+            Set cell = ws.Cells(r, c)
+            If Intersect(cell, hdr.MergeArea) Is Nothing Then
+                t = Norm(CellText(cell))
+                If Len(t) > 0 Then
+                    If t = lblKey Or StartsWithLabel(t, lblKey) Then
+                        v = ValueNextTo(cell, idx)
+                        If v <> "" Then FindInSection = v: Exit Function
+                    End If
+                End If
+            End If
+        Next c
+    Next r
+End Function
+
+Private Function StartsWithLabel(k As String, cand As String) As Boolean
+    Dim nx As String
+    If Len(k) > Len(cand) Then
+        If Left$(k, Len(cand)) = cand Then
+            nx = Mid$(k, Len(cand) + 1, 1)
+            StartsWithLabel = (nx = " " Or nx = "(" Or nx = ":" Or nx = "-" Or nx = "/")
+        End If
+    End If
+End Function
+
+'Value of the input box next to a label (merge-aware)
+Private Function ValueNextTo(lbl As Range, idx As Object) As String
+    Dim cur As Range, nxt As Range, b As Range, i As Long, t As String
+
+    Set cur = lbl.MergeArea
+    For i = 1 To MAX_RIGHT
+        If cur.Column + cur.Columns.Count > cur.Worksheet.Columns.Count Then Exit For
+        Set nxt = cur.Cells(1, cur.Columns.Count).Offset(0, 1)
+        Set cur = nxt.MergeArea
+        t = CellText(cur.Cells(1, 1))
+        If t <> "" Then ValueNextTo = t: Exit Function
+    Next i
+
+    If CHECK_BELOW Then
+        Set b = lbl.MergeArea.Cells(lbl.MergeArea.Rows.Count, 1).Offset(1, 0).MergeArea.Cells(1, 1)
+        t = CellText(b)
+        If t <> "" Then
+            If Not IsLabelCell(b, t, idx) Then ValueNextTo = t: Exit Function
+        End If
+    End If
+End Function
+
+Private Function IsLabelCell(cell As Range, t As String, idx As Object) As Boolean
+    Dim k As String: k = Norm(t)
+    If idx.Exists(k) Then
+        IsLabelCell = (idx(k).Address(External:=True) = cell.Address(External:=True))
+    End If
+End Function
+
+Private Function CellText(cell As Range) As String
+    Dim t As String
+    If IsError(cell.Value) Then Exit Function
+    t = cell.Text
+    If Len(t) > 0 And Replace(t, "#", "") = "" Then t = CStr(cell.Value)   'column too narrow -> ####
+    CellText = Trim$(Replace(t, Chr(160), " "))
+End Function
+
+Private Function Norm(ByVal s As String) As String
+    s = Replace(s, vbCr, " "): s = Replace(s, vbLf, " ")
+    s = Replace(s, vbTab, " "): s = Replace(s, Chr(160), " ")
+    s = LCase$(Trim$(s))
+    Do While InStr(s, "  ") > 0: s = Replace(s, "  ", " "): Loop
+    Do While Len(s) > 0
+        If Right$(s, 1) = ":" Or Right$(s, 1) = "*" Then
+            s = Trim$(Left$(s, Len(s) - 1))
+        Else
+            Exit Do
+        End If
+    Loop
+    Norm = s
+End Function
+
+'=================== helpers also used by the form ========================
+Public Function PickFile(title As String) As String
+    With Application.FileDialog(msoFileDialogFilePicker)
+        .Title = title
+        .AllowMultiSelect = False
+        .Filters.Clear
+        .Filters.Add "Excel files", "*.xlsx;*.xlsm;*.xlsb;*.xls"
+        If .Show = -1 Then PickFile = .SelectedItems(1)
+    End With
+End Function
+
+Public Function FileExists(ByVal p As String) As Boolean
+    p = Trim$(p)
+    If Len(p) = 0 Then Exit Function
+    On Error Resume Next
+    FileExists = (Len(Dir(p)) > 0)
+End Function
