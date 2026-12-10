@@ -49,9 +49,9 @@ Private Function BuildAliases() As Object
     AddAlias d, "Late Payments", "Number of Late Payments"
     AddAlias d, "Length Current Residence", "Length of Residence"
     AddAlias d, "Multi Policy Discount Auto", _
-        "Multi Policy Discounts >> Auto|Multi Policy Discount >> Auto"
+        "Multi-policy Discounts >> Auto|Multi-policy Discount >> Auto|Multi Policy Discounts >> Auto"
     AddAlias d, "Multi Policy Discount PLP", _
-        "Multi Policy Discounts >> PLP|Multi Policy Discount >> PLP"
+        "Multi-policy Discounts >> PLP|Multi-policy Discount >> PLP|Multi Policy Discounts >> PLP"
     AddAlias d, "Number of Baths", "Number of Full or 3/4 Baths"
     AddAlias d, "Number of Sq. Ft.", "Number of Sq. Ft|Number of Sq Ft"
 
