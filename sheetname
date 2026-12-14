@@ -1,23 +1,576 @@
-Hi Ash,
+import pandas as pd
+import os
+import re
+import io
+import copy
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from pypdf import PdfReader, PdfWriter
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from reportlab.lib.pagesizes import letter
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, PageBreak, Paragraph
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib import colors
 
-Good morning!
+styles = getSampleStyleSheet()
+normal_style = ParagraphStyle(name="NormalSmall", parent=styles["Normal"], fontSize=8, leading=9, alignment=1)
+header_style = ParagraphStyle(name="HeaderSmall", parent=styles["Normal"], fontSize=8, leading=9, alignment=1)
 
-We have completed the **Ratabase QC** for the following states: **AZ, IN, TX, CO, MO, IL, and WI.**
+width, height = letter
 
-Overall, everything looks good, except for a few observations that we would like to highlight:
+# =====================================================================
+# USER SETTINGS
+# =====================================================================
+# Base name for ALL final PDFs. Files are numbered continuously across all
+# groups, e.g. "Fire and water page 1 of 6.pdf" ... "Fire and water page 6 of 6.pdf"
+PDF_NAMES = "Fire and water"
 
-1. **Minimum Premium Base Rate Table:** We have used the C73 tab of the config file to validate the Minimum Premium Base Rate Table in Ratabase.
+MAX_PDF_SIZE_MB = 3
+OUTPUT_SUBFOLDER = "Proffs"
+MAPPING_EXCEL_NAME = "PDF_Mapping.xlsx"
 
-2. **IN – Observations:**
-   - **Company NAIC:** The company code for AEIC is mentioned in the R_Z_PM_Reinvoke, R_Z_Original_RSF, and R_Z_Cap_Rolloff tabs of the config. Could you please confirm whether this is correct or if any additional QC is required for this variable?
-   - **PM Cap Rolloff:** The factors are matching; however, the variable levels in the Term Counter / Rate Stabilization Year Count column differ between the config (2 to 10 and 9999) and the Ratabase export (1 to 9 and 9999).
-   - **Missing Files:** The requirements specifically mention New Teen Discount, Rate Stabilization, Minimum Premium, and Multi-policy Discount. However, we could not find the corresponding files for New Teen Discount and Multi-policy Discount.
+# Trailing values made only of 9s (99, 999, 9999 ...) at the BOTTOM of a fixed
+# column are shown as ">previous value". Add any other end markers here,
+# e.g. EXTRA_END_MARKERS = {1000, 100000}
+EXTRA_END_MARKERS = set()
 
-Please find the links to all the QC reports below for your review:
+# Number of CPU processes used to build PDFs. None = automatic, 1 = no parallel.
+WORKERS = None
 
-**Reports Link:** [Insert Link]
 
-Please let us know if you have any questions or require any further clarification.
+# ===== HELPERS =====
+def clean_text(x):
+    if pd.isna(x):
+        return ""
+    return " ".join(str(x).strip().lower().split())
 
-Regards,  
-Abhishek Kumar
+
+def get_fixed_columns(df):
+    for i, col in enumerate(df.columns):
+        if str(col).strip().lower() in ["fire", "risk"]:
+            return list(df.columns[:i])
+    return [df.columns[0]]
+
+
+def format_value(val):
+    try:
+        return f"{float(val):.4f}"
+    except (ValueError, TypeError):
+        return str(val)
+
+
+def transform_display(val):
+    try:
+        int_val = int(float(val))
+        if int_val < -10:
+            return "No information"
+        return str(int_val)
+    except (ValueError, TypeError, OverflowError):
+        return str(val)
+
+
+def whole_number(val):
+    try:
+        f = float(val)
+        return int(f) if f.is_integer() else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def is_end_marker(n):
+    if n is None:
+        return False
+    return n in EXTRA_END_MARKERS or (n > 9 and set(str(n)) == {"9"})
+
+
+def format_fixed_column(values):
+    """
+    Display text for one fixed column. Only the LAST rows are changed:
+    1,2,...,11,99,99  ->  1,2,...,11,>11,>11
+    """
+    shown = [transform_display(v) for v in values]
+
+    end = len(values)
+    while end > 0 and str(values[end - 1]).strip() == "":   # ignore blank bottom rows
+        end -= 1
+
+    start = end
+    while start > 0 and is_end_marker(whole_number(values[start - 1])):
+        start -= 1
+
+    if start == end or start == 0:
+        return shown
+
+    prev = whole_number(values[start - 1])
+    if prev is None or prev < -10:
+        return shown
+
+    # a single natural 99 right after 98 is a real value, not a marker
+    if end - start == 1 and whole_number(values[start]) - prev == 1:
+        return shown
+
+    shown[start:end] = [f">{prev}"] * (end - start)
+    return shown
+
+
+def format_date(val):
+    try:
+        return pd.to_datetime(val).strftime("%m/%d/%Y")
+    except Exception:
+        return str(val)
+
+
+def parse_footnote(text):
+    left   = re.search(r'left\s*"([^"]*)"',   text)
+    center = re.search(r'center\s*"([^"]*)"', text)
+    right  = re.search(r'right\s*"([^"]*)"',  text)
+    return (
+        left.group(1).strip()   if left   else "",
+        center.group(1).strip() if center else "",
+        right.group(1).strip()  if right  else ""
+    )
+
+
+def normalize_group(val):
+    """Turn Group_Val into a clean text key (1, 1.0, ' 1 ' -> '1')."""
+    if pd.isna(val):
+        return ""
+    s = str(val).strip()
+    try:
+        f = float(s)
+        if f == int(f):
+            return str(int(f))
+    except (ValueError, OverflowError):
+        pass
+    return s
+
+
+def safe_filename(name):
+    name = re.sub(r'[<>:"/\\|?*]', "_", str(name)).strip()
+    return name or "unnamed"
+
+
+# ===== HEADER / FOOTER =====
+def make_page_drawer(titles, version_text, footer_center, footer_right, page_cnt_title):
+
+    page_counter = {"count": 0}
+    effective = f"Effective: {format_date(version_text)}"   # computed once, not per page
+
+    def draw_page(canvas, doc):
+        page_counter["count"] += 1
+
+        canvas.setFont("Helvetica-Bold", 10)
+        y = height - 30
+        for t in titles:
+            if t:
+                canvas.drawCentredString(width / 2, y, str(t))
+                y -= 13
+
+        canvas.setFont("Helvetica", 8)
+        canvas.drawString(40, 35, effective)
+        canvas.drawCentredString(width / 2, 35, footer_center or "")
+        canvas.drawRightString(width - 40, 35, footer_right)
+        canvas.drawRightString(width - 40, 20, f"{page_cnt_title} {page_counter['count']}")
+
+    return draw_page
+
+
+# ===== PDF BUILDER (single memname) =====
+TABLE_STYLE = TableStyle([
+    ("GRID",          (0, 0), (-1, -1), 1, colors.black),
+    ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
+    ("LEFTPADDING",   (0, 0), (-1, -1), 4),
+    ("RIGHTPADDING",  (0, 0), (-1, -1), 4),
+    ("TOPPADDING",    (0, 0), (-1, -1), 2),
+    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+])
+
+
+def build_pdf(df, target, drawer, fixed_cols):
+
+    doc = SimpleDocTemplate(
+        target,
+        pagesize=letter,
+        leftMargin=40, rightMargin=40,
+        topMargin=110,
+        bottomMargin=55
+    )
+
+    elements = []
+    max_cols = 8
+
+    display_cols = list(df.columns)
+    fixed_cols = [c for c in fixed_cols if c in display_cols]
+    scrollable_cols = [c for c in display_cols if c not in fixed_cols]
+
+    usable_height = doc.height - 15
+    n_rows = len(df)
+
+    # format every column ONCE
+    text = {}
+    for col in display_cols:
+        values = df[col].tolist()
+        if col in fixed_cols:
+            text[col] = format_fixed_column(values)
+        else:
+            text[col] = [format_value(v) for v in values]
+
+    # caches: each distinct text is parsed and measured only once
+    para_cache = {}
+    height_cache = {}
+
+    def paragraph(markup, style):
+        key = (markup, style.name)
+        proto = para_cache.get(key)
+        if proto is None:
+            proto = para_cache[key] = Paragraph(markup, style)
+        return copy.copy(proto)
+
+    def body_markup(val):
+        return val.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def cell_height(markup, style, col_width):
+        key = (markup, style.name, col_width)
+        h = height_cache.get(key)
+        if h is None:
+            h = paragraph(markup, style).wrap(col_width - 8, usable_height)[1] + 4
+            height_cache[key] = h
+        return h
+
+    # column chunks + the height of every row, computed once
+    step = max_cols - len(fixed_cols)
+    chunks = []
+    for i in range(0, len(scrollable_cols), step):
+        columns = fixed_cols + scrollable_cols[i:i + step]
+        col_width = 70 if len(columns) < 5 else doc.width / len(columns)
+        head_h = max(cell_height(f"<b>{c}</b>", header_style, col_width) for c in columns)
+        row_h = [
+            max(cell_height(body_markup(text[c][r]), normal_style, col_width) for c in columns)
+            for r in range(n_rows)
+        ]
+        chunks.append((columns, col_width, head_h, row_h))
+
+    def last_row_that_fits(head_h, row_h, row_start):
+        total = head_h
+        row_end = row_start
+        while row_end < n_rows:
+            total += row_h[row_end]
+            if total > usable_height:
+                break
+            row_end += 1
+        return row_end
+
+    row_start = 0
+    while row_start < n_rows:
+
+        row_end = n_rows
+        for _, _, head_h, row_h in chunks:
+            row_end = min(row_end, last_row_that_fits(head_h, row_h, row_start))
+
+        if row_end <= row_start:
+            row_end = row_start + 1
+
+        for columns, col_width, head_h, row_h in chunks:
+            data = [[paragraph(f"<b>{c}</b>", header_style) for c in columns]]
+            for r in range(row_start, row_end):
+                data.append([paragraph(body_markup(text[c][r]), normal_style) for c in columns])
+
+            table = Table(data,
+                          colWidths=[col_width] * len(columns),
+                          rowHeights=[head_h] + row_h[row_start:row_end],
+                          hAlign="LEFT", splitByRow=1, repeatRows=1)
+            table.setStyle(TABLE_STYLE)
+
+            elements.append(table)
+            elements.append(PageBreak())
+
+        row_start = row_end
+
+    doc.build(elements, onFirstPage=drawer, onLaterPages=drawer)
+
+
+def build_one(job):
+    """Worker: build one memname PDF in memory. Returns (bytes, page_count)."""
+    df, fixed_cols, drawer_args = job
+    df = df.map(clean_text) if hasattr(df, "map") else df.applymap(clean_text)
+    buf = io.BytesIO()
+    build_pdf(df, buf, make_page_drawer(*drawer_args), fixed_cols)
+    data = buf.getvalue()
+    return data, len(PdfReader(io.BytesIO(data)).pages)
+
+
+def build_all(jobs, workers):
+    """jobs: {key: job}. Returns {key: (bytes, page_count)}."""
+    keys = list(jobs)
+    workers = workers or os.cpu_count() or 1
+    workers = min(workers, len(keys), 61)   # 61 = Windows limit
+
+    if workers > 1:
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                return dict(zip(keys, pool.map(build_one, [jobs[k] for k in keys])))
+        except BrokenProcessPool:
+            print(" Parallel mode not available here - running one by one")
+
+    return {k: build_one(jobs[k]) for k in keys}
+
+
+# ===== MERGING WITH SIZE LIMIT =====
+# A "segment" is (memname, pdf_bytes, [page indexes]).
+def _build_writer(segments):
+    writer = PdfWriter()
+    for _, data, pages in segments:
+        reader = PdfReader(io.BytesIO(data))
+        for p in pages:
+            writer.add_page(reader.pages[p])
+    return writer
+
+
+def _size_of(segments):
+    buf = io.BytesIO()
+    _build_writer(segments).write(buf)
+    return buf.tell()
+
+
+def split_into_parts(items, max_bytes):
+    """
+    items: list of (memname, pdf_bytes, page_count) in order.
+    Whole memname PDFs are kept together whenever possible; a single memname
+    PDF larger than the limit is split by pages.
+    """
+    parts = []
+    current = []
+    current_sum = 0          # sum of stand-alone sizes of the segments in 'current'
+
+    for memname, data, n_pages in items:
+        seg = (memname, data, list(range(n_pages)))
+        seg_size = _size_of([seg])
+
+        # Merged size is never meaningfully bigger than the sum of the single sizes,
+        # so the slow exact check is only needed when we are close to the limit.
+        if current_sum + seg_size <= max_bytes * 0.98 or _size_of(current + [seg]) <= max_bytes:
+            current.append(seg)
+            current_sum += seg_size
+            continue
+
+        if current:
+            parts.append(current)
+            current, current_sum = [], 0
+
+        if seg_size <= max_bytes:
+            current, current_sum = [seg], seg_size
+            continue
+
+        # too big even alone -> split by pages
+        idx = 0
+        chunks = []
+        while idx < n_pages:
+            take = n_pages - idx
+            while take > 1 and _size_of([(memname, data, list(range(idx, idx + take)))]) > max_bytes:
+                take = max(1, int(take * 0.8)) if take > 5 else take - 1
+            chunks.append((memname, data, list(range(idx, idx + take))))
+            idx += take
+        for c in chunks[:-1]:
+            parts.append([c])
+        current = [chunks[-1]]
+        current_sum = _size_of(current)
+
+    if current:
+        parts.append(current)
+    return parts
+
+
+# ===== MAPPING EXCEL (one row per memname) =====
+MAPPING_COLUMNS = ["Group_Val", "SRT_TAB_ID", "MemName", "PDF Name", "Start Page", "End Page", "PDF Part"]
+
+MISSING_TEXT = "NOT CREATED - sheet not found in config file"
+
+
+def join_cell(values):
+    """One value stays as it is; several values go on separate lines in one cell."""
+    if not values:
+        return ""
+    if len(values) == 1:
+        return values[0]
+    return "\n".join(str(v) for v in values)
+
+
+def add_unique(lst, value):
+    if value != "" and value not in lst:
+        lst.append(value)
+
+
+def save_mapping_excel(rows, path):
+    df = pd.DataFrame(rows, columns=MAPPING_COLUMNS + ["Missing"])
+    missing_flags = df["Missing"].tolist()
+    df = df[MAPPING_COLUMNS]
+
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Mapping")
+        ws = writer.sheets["Mapping"]
+
+        thin = Side(style="thin", color="000000")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        header_fill = PatternFill("solid", start_color="FFD966", end_color="FFD966")
+        red_fill = PatternFill("solid", start_color="F8CBAD", end_color="F8CBAD")
+
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+
+        for excel_row, is_missing in enumerate(missing_flags, start=2):
+            lines = 1
+            for cell in ws[excel_row]:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                cell.border = border
+                lines = max(lines, str(cell.value or "").count("\n") + 1)
+                if is_missing:
+                    cell.fill = red_fill
+                    cell.font = Font(bold=True)
+            ws.row_dimensions[excel_row].height = 15 * lines
+
+        for idx, col_cells in enumerate(ws.columns, start=1):
+            longest = max(
+                (len(line) for c in col_cells if c.value is not None
+                 for line in str(c.value).split("\n")),
+                default=0,
+            )
+            ws.column_dimensions[get_column_letter(idx)].width = longest + 4
+
+        ws.freeze_panes = "A2"
+
+
+# ===== MAIN FUNCTION =====
+def generate_single_reports(input_file, config_file, output_folder,
+                            pdf_names=PDF_NAMES, max_size_mb=MAX_PDF_SIZE_MB,
+                            workers=WORKERS):
+
+    base_name = safe_filename(pdf_names)
+    max_bytes = int(max_size_mb * 1024 * 1024)
+
+    final_folder = os.path.join(output_folder, OUTPUT_SUBFOLDER)
+    os.makedirs(final_folder, exist_ok=True)
+
+    input_df = pd.read_excel(input_file, sheet_name="Filing_tabs")
+    input_df.columns = input_df.columns.str.strip().str.lower()
+
+    if "group_val" not in input_df.columns:
+        raise ValueError(f"'Group_Val' column not found in Filing_tabs. Columns: {list(input_df.columns)}")
+
+    groups = {}     # group_val -> [(memname, job_key)], order of first appearance kept
+    jobs = {}       # job_key -> data needed to build that PDF
+    info = {}       # memname (lower) -> details for the mapping sheet
+
+    # ---------- Step 1: read everything (config workbook is opened only ONCE) ----------
+    with pd.ExcelFile(config_file) as config:
+        sheet_lookup = {}
+        for s in config.sheet_names:
+            sheet_lookup.setdefault(str(s).strip().lower(), s)
+        sheet_cache = {}
+
+        for row in input_df.to_dict("records"):
+
+            memname = str(row.get("memname", "")).strip()
+            if not memname or memname.lower() == "nan":
+                continue
+
+            group_val = normalize_group(row.get("group_val", ""))
+            if group_val == "":
+                group_val = memname  # no group value -> its own group
+
+            entry = info.setdefault(memname.lower(), {
+                "name": memname, "groups": [], "srt": [], "pages": [], "missing": False})
+            add_unique(entry["groups"], group_val)
+            add_unique(entry["srt"], normalize_group(row.get("srt_tab_id", "")))
+
+            print(f" Processing: {memname}  (Group_Val = {group_val})")
+
+            sheet_name = sheet_lookup.get(memname.lower())
+            if sheet_name is None:
+                print(f"    WARNING: no sheet named '{memname}' in config file - SKIPPED")
+                entry["missing"] = True
+                continue
+
+            if sheet_name not in sheet_cache:
+                sheet_cache[sheet_name] = config.parse(sheet_name).fillna("")
+            df = sheet_cache[sheet_name]
+
+            titles = [str(row.get(f"title{i}", "")) for i in range(1, 5)]
+            _, center, right = parse_footnote(str(row.get("footnote1", "")))
+            drawer_args = (titles, str(row.get("version_current", "")), center, right,
+                           str(row.get("page_cnt_title", "")))
+
+            key = safe_filename(memname).lower()
+            jobs[key] = (df, get_fixed_columns(df), drawer_args)
+            groups.setdefault(group_val, []).append((memname, key))
+
+    # ---------- Step 2: build the PDFs (in parallel) ----------
+    print(f"\n Building {len(jobs)} PDF(s)...")
+    built = build_all(jobs, workers)
+
+    # ---------- Step 3: merge per group (max size enforced) ----------
+    all_parts = []
+    for group_val, members in groups.items():
+        print(f" Merging Group_Val = {group_val} ({len(members)} memname(s))")
+        items = [(memname, *built[key]) for memname, key in members]
+        all_parts.extend(split_into_parts(items, max_bytes))
+
+    # ---------- Step 4: write files, record page ranges ----------
+    total_files = len(all_parts)
+    all_pdfs = []
+    order = []      # memnames in the order they appear in the PDFs
+
+    for file_no, segments in enumerate(all_parts, start=1):
+        pdf_name = f"{base_name} page {file_no} of {total_files}.pdf"
+        final_path = os.path.join(final_folder, pdf_name)
+        with open(final_path, "wb") as f:
+            _build_writer(segments).write(f)
+        all_pdfs.append(final_path)
+        print(f"    Saved: {final_path}  ({os.path.getsize(final_path) / 1024 / 1024:.2f} MB)")
+
+        page = 1
+        for memname, _, pages in segments:
+            key = memname.lower()
+            if key not in order:
+                order.append(key)
+            info[key]["pages"].append(
+                (pdf_name, page, page + len(pages) - 1, f"{file_no} of {total_files}"))
+            page += len(pages)
+
+    # ---------- Step 5: mapping Excel ----------
+    order += [k for k, e in info.items() if e["missing"] and k not in order]  # missing at bottom
+
+    mapping_rows = []
+    for key in order:
+        e = info[key]
+        missing = e["missing"]
+        mapping_rows.append({
+            "Group_Val":  join_cell(e["groups"]),
+            "SRT_TAB_ID": join_cell(e["srt"]),
+            "MemName":    e["name"],
+            "PDF Name":   MISSING_TEXT if missing else join_cell([p[0] for p in e["pages"]]),
+            "Start Page": join_cell([p[1] for p in e["pages"]]),
+            "End Page":   join_cell([p[2] for p in e["pages"]]),
+            "PDF Part":   join_cell([p[3] for p in e["pages"]]),
+            "Missing":    missing,
+        })
+
+    mapping_path = os.path.join(final_folder, MAPPING_EXCEL_NAME)
+    save_mapping_excel(mapping_rows, mapping_path)
+    print(f"\n Mapping sheet saved: {mapping_path}")
+
+    print(" DONE")
+    return all_pdfs
+
+
+if __name__ == "__main__":
+    generate_single_reports(
+        input_file=r"D:\filling_input_exl\input.xlsx",
+        config_file=r"D:\filling_input_exl\config2.xlsx",
+        output_folder=r"D:\filling_input_exl",   # "Proffs" folder is created inside this
+        pdf_names=PDF_NAMES,
+        max_size_mb=MAX_PDF_SIZE_MB,
+    )
