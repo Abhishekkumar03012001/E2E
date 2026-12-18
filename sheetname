@@ -1145,6 +1145,16 @@ def generate_single_reports(input_file, config_file, output_folder,
         if m and m.lower() != "nan":
             row_by_name[m.lower()] = rec
 
+    # Table_Include column of Filing_tabs: only memnames marked Yes are printed
+    has_include_col = "table_include" in input_df.columns
+    if not has_include_col:
+        print(" WARNING: column 'Table_Include' not found in Filing_tabs - all memnames are printed")
+
+    def included(rec):
+        if not has_include_col:
+            return True
+        return text_of(rec.get("table_include")).lower() in YES_WORDS
+
     groups = {}     # group_val -> [(memname, job_key)], order of first appearance kept
     jobs = {}       # job_key -> data needed to build that PDF
     info = {}       # memname (lower) -> details for the mapping sheet
@@ -1165,8 +1175,8 @@ def generate_single_reports(input_file, config_file, output_folder,
         # get a page of their own - they only appear inside the joined table of their memname.
         absorbed = {}       # source sheet (lower) -> memname (lower) of the joined table
         for m_low, src_list in inputs["append"].items():
-            group_row = row_by_name.get(m_low)
-            if group_row is None or text_of(group_row.get("table_include")).lower() not in YES_WORDS:
+            # memname (e.g. SCP_CE) must be in Filing_tabs with Table_Include = Yes
+            if m_low not in row_by_name or not included(row_by_name[m_low]):
                 continue
             if not any(s.lower() in sheet_lookup for s in src_list):
                 continue
@@ -1178,6 +1188,10 @@ def generate_single_reports(input_file, config_file, output_folder,
 
             memname = str(row.get("memname", "")).strip()
             if not memname or memname.lower() == "nan":
+                continue
+
+            if not included(row):
+                print(f" Skipping: {memname}  (Table_Include is not Yes)")
                 continue
 
             group_val = normalize_group(row.get("group_val", ""))
@@ -1206,25 +1220,22 @@ def generate_single_reports(input_file, config_file, output_folder,
             first_row = None          # Filing_tabs row of the first appended sheet
 
             if append_sheets:
-                if text_of(row.get("table_include")).lower() not in YES_WORDS:
-                    print("    Table_Include is not Yes - APPEND_FACTOR_TAB skipped")
-                else:
-                    found = []
-                    for s in append_sheets:
-                        real = sheet_lookup.get(s.lower())
-                        if real is None:
-                            print(f"    WARNING: sheet '{s}' not found in config file - not appended")
-                        else:
-                            found.append((s, get_sheet(real)))
-                    if found:
-                        df = append_tables(memname, found, inputs)
-                        if df is not None:
-                            first = append_sheets[0].lower()
-                            first_row = row_by_name.get(first)
-                            repl_rules = rules["repl"] or sheet_rules(inputs, first)["repl"]
-                            rules = {"drop": set(), "labels": {}, "repl": repl_rules}   # headers are final
-                            prebuilt = True
-                            print(f"    Appended {len(found)} sheet(s) into one table")
+                found = []
+                for s in append_sheets:
+                    real = sheet_lookup.get(s.lower())
+                    if real is None:
+                        print(f"    WARNING: sheet '{s}' not found in config file - not appended")
+                    else:
+                        found.append((s, get_sheet(real)))
+                if found:
+                    df = append_tables(memname, found, inputs)
+                    if df is not None:
+                        first = append_sheets[0].lower()
+                        first_row = row_by_name.get(first)
+                        repl_rules = rules["repl"] or sheet_rules(inputs, first)["repl"]
+                        rules = {"drop": set(), "labels": {}, "repl": repl_rules}   # headers are final
+                        prebuilt = True
+                        print(f"    Appended {len(found)} sheet(s) into one table")
 
             if df is None:
                 sheet_name = sheet_lookup.get(memname.lower())
