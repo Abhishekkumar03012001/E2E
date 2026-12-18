@@ -1,9 +1,12 @@
 import pandas as pd
+import openpyxl
 import os
 import re
 import io
 import copy
 import time
+import math
+import numbers
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from pypdf import PdfReader, PdfWriter
@@ -13,7 +16,9 @@ from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, PageBreak, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import stringWidth
+from reportlab.pdfbase.ttfonts import TTFont
 
 styles = getSampleStyleSheet()
 
@@ -40,6 +45,27 @@ STACK_GAP = 14
 # is used directly as points.   (T=2*n+4 pt: 2 -> 8 pt, 3 -> 10 pt)
 FONT_SIZE_MAP = {1: 6, 2: 8, 3: 10, 4: 12, 5: 14, 6: 16, 7: 18}
 
+# Fonts: True = use the real font files of this computer (Arial, Times New Roman,
+# Calibri, Verdana ...). False = only the built-in PDF fonts (Helvetica, Times, Courier).
+USE_SYSTEM_FONTS = True
+
+# Numbers: Decimal_Value 12.4 (PAGE_SPLIT row) = 12 digits before the decimal point
+# (more -> exponential) and 4 decimals. These are used when the row is missing.
+DEFAULT_DIGITS = 12
+DEFAULT_DECIMALS = 4
+
+# memnames that always use their own number of decimals (memname STARTS WITH the key)
+DECIMAL_EXCEPTIONS = {"R_Z_Tier": 5}
+
+# APPEND_FACTOR_TAB: how the listed sheets are put together
+#   "rows"    = every sheet gives ONE row (row name = its first column header, value = its rate)
+#   "columns" = sheets are joined side by side on their first column, each rate column is a column
+# Memnames not listed here are detected automatically (all sheets with one data row -> rows).
+APPEND_LAYOUT = {"SCP_CE": "rows", "USCP_CE": "columns"}
+
+# Headers of the joined table, used when no UPDATE_LABEL row (INDICATOR_ID = the memname) gives them
+APPEND_DEFAULT_LABELS = {"SCP_CE": ("Coverage", "Rate per 100"), "USCP_CE": ("Coverage",)}
+
 # Number of CPU processes used to build PDFs. None = automatic, 1 = no parallel.
 WORKERS = None
 
@@ -48,10 +74,15 @@ NO_WORDS = {"n", "no", "false", "0"}
 
 
 # ===== HELPERS =====
-def clean_text(x):
-    if pd.isna(x):
+def clean_cell(x):
+    """Cell of the config sheet: text is trimmed (upper/lower case kept), numbers stay numbers."""
+    if isinstance(x, str):
+        return " ".join(x.split())
+    if x is None or x is pd.NA:
         return ""
-    return " ".join(str(x).split())     # keeps the Excel upper/lower case
+    if isinstance(x, float) and math.isnan(x):
+        return ""
+    return x
 
 
 def text_of(v):
@@ -72,21 +103,53 @@ def norm_key(s):
     return re.sub(r"\s+", "_", text_of(s)).lower()
 
 
-def format_value(val):
-    try:
-        return f"{float(val):.4f}"
-    except (ValueError, TypeError):
-        return str(val)
+def to_number(v):
+    """int / float for numeric cells (and numeric looking text), None for other text."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, numbers.Integral):
+        return int(v)
+    if isinstance(v, numbers.Real):
+        return float(v) if math.isfinite(v) else None
+    if isinstance(v, str):
+        t = v.strip()
+        try:
+            return int(t)
+        except ValueError:
+            pass
+        try:
+            f = float(t)
+            return f if math.isfinite(f) else None
+        except ValueError:
+            return None
+    return None
 
 
-def transform_display(val):
-    try:
-        int_val = int(float(val))
-        if int_val < -10:
-            return "No information"
-        return str(int_val)
-    except (ValueError, TypeError, OverflowError):
+def format_number(n, digits, decimals):
+    """
+    Integer in the config  -> no decimals.     Float in the config -> exactly 'decimals' decimals.
+    No leading zeros. More than 'digits' digits before the decimal point -> exponential.
+    """
+    if abs(n) >= 10 ** digits:
+        return f"{float(n):.{decimals}E}"
+    if isinstance(n, int):
+        return str(n)
+    return f"{n:.{decimals}f}"
+
+
+def format_value(val, digits, decimals):
+    n = to_number(val)
+    return str(val) if n is None else format_number(n, digits, decimals)
+
+
+def transform_display(val, digits, decimals):
+    """Fixed columns: same as format_value, plus 'No information' for values below -10."""
+    n = to_number(val)
+    if n is None:
         return str(val)
+    if int(n) < -10:
+        return "No information"
+    return format_number(n, digits, decimals)
 
 
 def normalize_group(val):
@@ -156,17 +219,96 @@ FONT_FILES = {
     "courier":   ("Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"),
 }
 
+# face -> font file names of (regular, bold, italic, bold italic). The first name found on
+# the computer is used (Windows names first, look-alike fonts of Linux / Mac after them).
+FONT_FAMILIES = {
+    "arial": (("arial.ttf", "liberationsans-regular.ttf", "arimo-regular.ttf"),
+              ("arialbd.ttf", "liberationsans-bold.ttf", "arimo-bold.ttf"),
+              ("ariali.ttf", "liberationsans-italic.ttf", "arimo-italic.ttf"),
+              ("arialbi.ttf", "liberationsans-bolditalic.ttf", "arimo-bolditalic.ttf")),
+    "arial narrow": (("arialn.ttf", "liberationsansnarrow-regular.ttf"),
+                     ("arialnb.ttf", "liberationsansnarrow-bold.ttf"),
+                     ("arialni.ttf", "liberationsansnarrow-italic.ttf"),
+                     ("arialnbi.ttf", "liberationsansnarrow-bolditalic.ttf")),
+    "times new roman": (("times.ttf", "liberationserif-regular.ttf", "tinos-regular.ttf"),
+                        ("timesbd.ttf", "liberationserif-bold.ttf", "tinos-bold.ttf"),
+                        ("timesi.ttf", "liberationserif-italic.ttf", "tinos-italic.ttf"),
+                        ("timesbi.ttf", "liberationserif-bolditalic.ttf", "tinos-bolditalic.ttf")),
+    "courier new": (("cour.ttf", "liberationmono-regular.ttf", "cousine-regular.ttf"),
+                    ("courbd.ttf", "liberationmono-bold.ttf", "cousine-bold.ttf"),
+                    ("couri.ttf", "liberationmono-italic.ttf", "cousine-italic.ttf"),
+                    ("courbi.ttf", "liberationmono-bolditalic.ttf", "cousine-bolditalic.ttf")),
+    "calibri": (("calibri.ttf", "carlito-regular.ttf"), ("calibrib.ttf", "carlito-bold.ttf"),
+                ("calibrii.ttf", "carlito-italic.ttf"), ("calibriz.ttf", "carlito-bolditalic.ttf")),
+    "verdana": (("verdana.ttf",), ("verdanab.ttf",), ("verdanai.ttf",), ("verdanaz.ttf",)),
+    "tahoma": (("tahoma.ttf",), ("tahomabd.ttf",), ("tahoma.ttf",), ("tahomabd.ttf",)),
+    "georgia": (("georgia.ttf",), ("georgiab.ttf",), ("georgiai.ttf",), ("georgiaz.ttf",)),
+    "segoe ui": (("segoeui.ttf",), ("segoeuib.ttf",), ("segoeuii.ttf",), ("segoeuiz.ttf",)),
+    "trebuchet ms": (("trebuc.ttf",), ("trebucbd.ttf",), ("trebucit.ttf",), ("trebucbi.ttf",)),
+}
+FONT_FAMILIES["times"] = FONT_FAMILIES["times new roman"]
+FONT_FAMILIES["courier"] = FONT_FAMILIES["courier new"]
+
+BUILTIN_FACES = ("", "helvetica", "arial", "times", "times new roman", "courier", "courier new")
+
+_font_index = None
+
+
+def font_index():
+    """{lower-case file name: path} of all .ttf files on this computer (searched once)."""
+    global _font_index
+    if _font_index is None:
+        _font_index = {}
+        dirs = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
+                os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Windows\Fonts"),
+                "/Library/Fonts", "/System/Library/Fonts", "/usr/share/fonts", "/usr/local/share/fonts",
+                os.path.expanduser("~/.fonts"), os.path.expanduser("~/.local/share/fonts")]
+        for d in dirs:
+            if os.path.isdir(d):
+                for root, _, files in os.walk(d):
+                    for f in files:
+                        if f.lower().endswith(".ttf"):
+                            _font_index.setdefault(f.lower(), os.path.join(root, f))
+    return _font_index
+
+
+def find_font_file(face, bold, italic):
+    key = " ".join(face.lower().split())
+    index = font_index()
+    family = FONT_FAMILIES.get(key)
+    if family is None:         # unknown face: try the usual file name patterns
+        stem = key.replace(" ", "")
+        family = ((stem + ".ttf",),
+                  (stem + "b.ttf", stem + "bd.ttf", stem + "-bold.ttf"),
+                  (stem + "i.ttf", stem + "-italic.ttf"),
+                  (stem + "z.ttf", stem + "bi.ttf", stem + "-bolditalic.ttf"))
+    wanted = int(bold) + 2 * int(italic)
+    for i in [wanted] + ([1] if bold else []) + [0]:
+        for name in family[i]:
+            if name in index:
+                return index[name]
+    return None
+
 
 def resolve_font(face, weight, style, size, default):
-    """-> (reportlab font name, size in points)."""
+    """-> (font name, size in points, font file or None)."""
     default_name, default_size = default
+    face, weight, style = face.strip(), weight.strip().lower(), style.strip().lower()
+    bold = "bold" in weight or weight in ("600", "700", "800", "900", "heavy", "black")
+    italic = style in ("italic", "oblique")
+
+    name, path = default_name, None
     if face or weight or style:
-        family = "times" if "times" in face.lower() else "courier" if "courier" in face.lower() else "helvetica"
-        bold = "bold" in weight.lower()
-        italic = style.lower() in ("italic", "oblique")
-        name = FONT_FILES[family][int(bold) + 2 * int(italic)]
-    else:
-        name = default_name
+        face_l = face.lower()
+        if USE_SYSTEM_FONTS and face_l not in ("", "helvetica"):
+            path = find_font_file(face, bold, italic)
+        if path:
+            name = "TTF-" + os.path.basename(path).lower().replace(".", "_")
+        else:
+            if face_l not in BUILTIN_FACES:
+                print(f" WARNING: font '{face}' not found on this computer - Helvetica is used instead")
+            family = "times" if "times" in face_l else "courier" if "courier" in face_l else "helvetica"
+            name = FONT_FILES[family][int(bold) + 2 * int(italic)]
 
     try:
         n = float(size)
@@ -175,20 +317,22 @@ def resolve_font(face, weight, style, size, default):
             points = default_size
     except (ValueError, TypeError):
         points = default_size
-    return name, points
+    return name, points, path
 
 
 def resolve_fonts(font_options):
-    """font_options: {'T_FACE': 'Arial', ...}  ->  {'T': (name, size), 'F': ..., 'B': ...}"""
+    """font_options: {'T_FACE': 'Arial', ...}  ->  {'T': (name, size, file), 'F': ..., 'B': ...}"""
     defaults = {"T": ("Helvetica-Bold", 10), "F": ("Helvetica", 8), "B": ("Helvetica-Bold", 8)}
-    fonts = {}
-    for k, default in defaults.items():
-        fonts[k] = resolve_font(font_options.get(f"{k}_FACE", ""), font_options.get(f"{k}_WEIGHT", ""),
-                                font_options.get(f"{k}_STYLE", ""), font_options.get(f"{k}_SIZE", ""),
-                                default)
-        if not any(font_options.get(f"{k}_{a}") for a in ("FACE", "WEIGHT", "STYLE")):
-            fonts[k] = (default[0], fonts[k][1])
-    return fonts
+    return {k: resolve_font(font_options.get(f"{k}_FACE", ""), font_options.get(f"{k}_WEIGHT", ""),
+                            font_options.get(f"{k}_STYLE", ""), font_options.get(f"{k}_SIZE", ""), d)
+            for k, d in defaults.items()}
+
+
+def register_fonts(fonts):
+    """Real font files must be registered in every process that builds a PDF."""
+    for name, _, path in fonts.values():
+        if path and name not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(name, path))
 
 
 # ===== FILING_INPUTS SHEET =====
@@ -200,7 +344,8 @@ def parse_filing_inputs(df):
     Reads the Filing_Inputs sheet (INDICATOR, INDICATOR_ID, INDICATOR_VALUE, ...).
     Everything is case-insensitive.
     """
-    rules = {"coverage": {}, "drop": {}, "labels": {}, "repl": {}, "fonts": {}, "append": {}}
+    rules = {"coverage": {}, "drop": {}, "labels": {}, "repl": {}, "fonts": {}, "append": {},
+             "digits": DEFAULT_DIGITS, "decimals": DEFAULT_DECIMALS}
     if df is None:
         return rules
 
@@ -244,6 +389,13 @@ def parse_filing_inputs(df):
             else:
                 print(f"    WARNING: cannot read DATA_REPLACEMENT value '{value}' of {ident}")
 
+        elif indicator == "page_split" and key == "decimal_value":
+            digits, _, decimals = value.partition(".")       # 12.4 = 12 digits, 4 decimals
+            if digits.strip().isdigit():
+                rules["digits"] = int(digits)
+            if decimals.strip().isdigit():
+                rules["decimals"] = int(decimals)
+
         elif indicator == "append_factor_tab":
             rules["append"][key] = [s.strip() for s in value.split("|") if s.strip()]
 
@@ -266,7 +418,7 @@ def has_rules(r):
 
 # ===== COLUMN PREPARATION (inside the worker) =====
 def same_value(cell, old):
-    if cell == old:
+    if isinstance(cell, str) and cell == old:
         return True
     try:
         return float(cell) == float(old)
@@ -274,7 +426,7 @@ def same_value(cell, old):
         return False
 
 
-def prepare_columns(df, rules, coverage):
+def prepare_columns(df, rules, coverage, digits, decimals):
     """
     Returns ([(label, texts, is_fixed), ...] fixed columns first, replacement report).
       - COVERAGE_LIST: listed columns are NOT fixed (shown only when Y); all others are fixed.
@@ -282,7 +434,6 @@ def prepare_columns(df, rules, coverage):
       - DROP_COLUMN / UPDATE_LABEL use the column position (1 = first column of the sheet).
       - DATA_REPLACEMENT is applied to fixed columns only.
     """
-    df = df.map(clean_text) if hasattr(df, "map") else df.applymap(clean_text)
     n = df.shape[1]
     labels0 = [str(c) for c in df.columns]
 
@@ -315,10 +466,10 @@ def prepare_columns(df, rules, coverage):
             is_fixed = i in fixed_idx
 
         label = rules["labels"].get(i + 1, labels0[i])
-        values = df.iloc[:, i].tolist()
+        values = [clean_cell(v) for v in df.iloc[:, i].tolist()]
 
         if is_fixed:
-            texts = [transform_display(v) for v in values]
+            texts = [transform_display(v, digits, decimals) for v in values]
             if repl:
                 for j, v in enumerate(values):
                     for var, var_name, old, new in repl:
@@ -329,7 +480,7 @@ def prepare_columns(df, rules, coverage):
                             break
             fixed_cols.append((label, texts, True))
         else:
-            other_cols.append((label, [format_value(v) for v in values], False))
+            other_cols.append((label, [format_value(v, digits, decimals) for v in values], False))
 
     report = [{"Rule": k[0], "Column": k[1], "Excel Value": k[2], "Shown In PDF": k[3], "Rows": c}
               for k, c in counts.items()]
@@ -370,8 +521,8 @@ def make_page_drawer(titles, footnotes, page_cnt_title, fonts):
                 the page counter is always the last line.
     """
     page_counter = {"count": 0}
-    title_font, title_size = fonts["T"]
-    foot_font, foot_size = fonts["F"]
+    title_font, title_size = fonts["T"][:2]
+    foot_font, foot_size = fonts["F"][:2]
     title_lead = title_size + 3
     foot_gap = foot_size + 2
     n = len(footnotes)
@@ -413,7 +564,7 @@ TABLE_STYLE = TableStyle([
 
 
 def make_style(tag, font):
-    name, size = font
+    name, size = font[:2]
     return ParagraphStyle(name=f"{tag}-{name}-{size}", parent=styles["Normal"], fontName=name,
                           fontSize=size, leading=size + 1, alignment=1)
 
@@ -474,19 +625,35 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
     else:
         index_chunks = []
 
+    def small_table_widths(idxs):
+        """Up to 5 columns: 70 pt each, only a column with long text gets wider."""
+        font_name, font_size = fonts["F"][:2]
+        widths = []
+        for i in idxs:
+            longest = max((stringWidth(t, font_name, font_size) for t in set(cols[i][1])), default=0)
+            widths.append(max(70, longest + 10))
+        excess = sum(widths) - doc.width
+        if excess > 0:
+            extra = [w - 70 for w in widths]
+            widths = [w - excess * e / sum(extra) for w, e in zip(widths, extra)]
+        return widths
+
     chunks = []
     for idxs in index_chunks:
-        col_width = 70 if len(idxs) < 5 else doc.width / len(idxs)
+        if len(idxs) <= 5:
+            widths = small_table_widths(idxs)
+        else:
+            widths = [doc.width / len(idxs)] * len(idxs)
         heads = []
-        for i in idxs:
-            style, pad = fit_header(cols[i][0], col_width, head_style)
+        for i, w in zip(idxs, widths):
+            style, pad = fit_header(cols[i][0], w, head_style)
             heads.append((esc(cols[i][0]), style, pad))
-        head_h = max(cell_height(m, s, col_width, p) for m, s, p in heads)
+        head_h = max(cell_height(m, st, w, p) for (m, st, p), w in zip(heads, widths))
         row_h = [
-            max(cell_height(esc(cols[i][1][r]), body_style, col_width) for i in idxs)
+            max(cell_height(esc(cols[i][1][r]), body_style, w) for i, w in zip(idxs, widths))
             for r in range(n_rows)
         ]
-        chunks.append({"idxs": idxs, "w": col_width, "heads": heads, "head_h": head_h, "row_h": row_h})
+        chunks.append({"idxs": idxs, "widths": widths, "heads": heads, "head_h": head_h, "row_h": row_h})
 
     def make_table(ch, a, b):
         data = [[paragraph(m, s) for m, s, _ in ch["heads"]]]
@@ -494,7 +661,7 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
             data.append([paragraph(esc(cols[i][1][r]), body_style) for i in ch["idxs"]])
 
         table = Table(data,
-                      colWidths=[ch["w"]] * len(ch["idxs"]),
+                      colWidths=ch["widths"],
                       rowHeights=[ch["head_h"]] + ch["row_h"][a:b],
                       hAlign="CENTER", splitByRow=1, repeatRows=1)
         table.setStyle(TABLE_STYLE)
@@ -551,7 +718,8 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
 
 def build_one(job):
     """Worker: build one memname PDF in memory. Returns (bytes, page_count, replacement report)."""
-    cols, report = prepare_columns(job["df"], job["rules"], job["coverage"])
+    register_fonts(job["fonts"])
+    cols, report = prepare_columns(job["df"], job["rules"], job["coverage"], job["digits"], job["decimals"])
     buf = io.BytesIO()
     drawer = make_page_drawer(job["titles"], job["footnotes"], job["page_cnt_title"], job["fonts"])
     build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"])
@@ -760,6 +928,80 @@ def save_mapping_excel(rows, path, replaced):
         rs.freeze_panes = "A2"
 
 
+# ===== READING THE CONFIG WORKBOOK =====
+def has_decimal_format(fmt):
+    """Excel number format with decimals (0.00, 0.0000, #,##0.00 ...)? General / 0 / #,##0 -> False."""
+    fmt = str(fmt).split(";")[0]
+    fmt = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", fmt)
+    return bool(re.search(r"[0#?]\.[0#?]", fmt))
+
+
+def read_sheet(ws):
+    """
+    Sheet -> DataFrame of Python objects (text stays text, numbers stay numbers).
+    A whole number in a cell that Excel shows with decimals (format 0.0000) is a FLOAT,
+    a whole number in a General / 0 cell is an INTEGER.
+    """
+    decimal_style = {}
+    rows = []
+    for row in ws.iter_rows():
+        vals = []
+        for c in row:
+            v = c.value
+            if isinstance(v, int) and not isinstance(v, bool):
+                sid = getattr(c, "_style_id", 0)
+                flag = decimal_style.get(sid)
+                if flag is None:
+                    try:
+                        flag = has_decimal_format(c.number_format)
+                    except Exception:
+                        flag = False
+                    decimal_style[sid] = flag
+                if flag:
+                    v = float(v)
+            vals.append("" if v is None else v)
+        rows.append(vals)
+
+    while rows and all(v == "" for v in rows[-1]):          # empty rows at the end
+        rows.pop()
+    width = max((i + 1 for r in rows for i, v in enumerate(r) if v != ""), default=0)
+    if not rows or width == 0:
+        return pd.DataFrame()
+
+    header = [(r if r != "" else f"Unnamed: {i}") for i, r in enumerate(rows[0][:width])]
+    header = [str(h) for h in header]
+    body = [(r + [""] * width)[:width] for r in rows[1:]]
+    return pd.DataFrame(body, columns=header, dtype=object)
+
+
+class ConfigBook:
+    """Config workbook. Same use as pd.ExcelFile: .sheet_names, .parse(name), 'with'."""
+
+    def __init__(self, path):
+        self.wb = None
+        self.xl = None
+        try:
+            self.wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            self.sheet_names = list(self.wb.sheetnames)
+        except Exception:                      # e.g. .xls -> pandas (Excel number formats not available)
+            self.xl = pd.ExcelFile(path)
+            self.sheet_names = list(self.xl.sheet_names)
+
+    def parse(self, name, **kwargs):
+        if self.wb is not None:
+            return read_sheet(self.wb[name])
+        return self.xl.parse(name, dtype=object)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.wb is not None:
+            self.wb.close()
+        if self.xl is not None:
+            self.xl.close()
+
+
 # ===== READING THE INPUT WORKBOOK =====
 def pick_sheet(names_lower, candidates):
     for c in candidates:
@@ -768,18 +1010,84 @@ def pick_sheet(names_lower, candidates):
     return None
 
 
-def combine_sheets(name, dfs):
-    """APPEND_FACTOR_TAB: the rows of all sheets are put under each other (same headers)."""
-    first = dfs[0][1]
-    parts = [first]
-    for sheet, d in dfs[1:]:
-        if d.shape[1] != first.shape[1]:
-            print(f"    WARNING: sheet '{sheet}' has a different number of columns than '{dfs[0][0]}' - NOT appended")
-            continue
-        d = d.copy()
-        d.columns = first.columns
-        parts.append(d)
-    return pd.concat(parts, ignore_index=True)
+def append_tables(memname, sheets, inputs):
+    """
+    APPEND_FACTOR_TAB: puts the listed sheets together into ONE table with final headers.
+      rows    : each sheet = one row. Row name = header of its first column (after UPDATE_LABEL),
+                value(s) = first data row of the other columns.
+      columns : sheets are joined on their first column; every other column of every sheet
+                becomes a column (header = UPDATE_LABEL of that sheet, else its own header).
+    Headers of the first column / of the 'rows' table: UPDATE_LABEL of the memname, else
+    APPEND_DEFAULT_LABELS, else the headers of the first sheet.
+    """
+    labels = inputs["labels"]
+    mem_labels = labels.get(memname.lower(), {})
+    default = {k.lower(): v for k, v in APPEND_DEFAULT_LABELS.items()}.get(memname.lower(), ())
+
+    first_name, first = sheets[0]
+    n_cols = first.shape[1]
+    if n_cols < 2:
+        print(f"    WARNING: sheet '{first_name}' has fewer than 2 columns - nothing to append")
+        return None
+
+    ok = []
+    for name, df in sheets:
+        if df.shape[1] != n_cols:
+            print(f"    WARNING: sheet '{name}' has {df.shape[1]} columns, '{first_name}' has {n_cols} - NOT appended")
+        else:
+            ok.append((name, df))
+
+    layout = {k.lower(): v for k, v in APPEND_LAYOUT.items()}.get(memname.lower())
+    if layout is None:
+        layout = "rows" if all(len(d) == 1 for _, d in ok) else "columns"
+
+    if layout == "rows":
+        headers = [mem_labels.get(j + 1) or (default[j] if j < len(default) else "") or str(first.columns[j])
+                   for j in range(n_cols)]
+        data = []
+        for name, df in ok:
+            if len(df) == 0:
+                print(f"    WARNING: sheet '{name}' has no data row - skipped")
+                continue
+            if len(df) > 1:
+                print(f"    WARNING: sheet '{name}' has {len(df)} data rows - only the first one is used")
+            row_name = labels.get(name.lower(), {}).get(1) or str(df.columns[0])
+            data.append([row_name] + df.iloc[0].tolist()[1:])
+        if not data:
+            return None
+        return pd.DataFrame(data, columns=headers, dtype=object)
+
+    # layout == "columns"
+    def key_of(v):
+        v = clean_cell(v)
+        n = to_number(v)
+        return ("n", n) if n is not None else ("s", str(v))
+
+    first_labels = labels.get(first_name.lower(), {})
+    head1 = (mem_labels.get(1) or (default[0] if default else "") or first_labels.get(1)
+             or str(first.columns[0]))
+
+    keys, shown, position = [], [], {}
+    lookups = []
+    for name, df in ok:
+        lookup = {}
+        for r, v in enumerate(df.iloc[:, 0].tolist()):
+            k = key_of(v)
+            lookup.setdefault(k, r)
+            if k not in position:
+                position[k] = len(keys)
+                keys.append(k)
+                shown.append(clean_cell(v))
+        lookups.append(lookup)
+
+    headers, columns = [head1], [shown]
+    for (name, df), lookup in zip(ok, lookups):
+        sheet_labels = labels.get(name.lower(), {})
+        for j in range(1, n_cols):
+            values = df.iloc[:, j].tolist()
+            headers.append(sheet_labels.get(j + 1) or str(df.columns[j]))
+            columns.append([values[lookup[k]] if k in lookup else "" for k in keys])
+    return pd.DataFrame(list(zip(*columns)), columns=headers, dtype=object)
 
 
 # ===== MAIN FUNCTION =====
@@ -830,7 +1138,7 @@ def generate_single_reports(input_file, config_file, output_folder,
     info = {}       # memname (lower) -> details for the mapping sheet
 
     # ---------- Step 1: read everything (config workbook is opened only ONCE) ----------
-    with pd.ExcelFile(config_file) as config:
+    with ConfigBook(config_file) as config:
         sheet_lookup = {}
         for s in config.sheet_names:
             sheet_lookup.setdefault(str(s).strip().lower(), s)
@@ -838,7 +1146,7 @@ def generate_single_reports(input_file, config_file, output_folder,
 
         def get_sheet(sheet_name):
             if sheet_name not in sheet_cache:
-                sheet_cache[sheet_name] = config.parse(sheet_name).fillna("")
+                sheet_cache[sheet_name] = config.parse(sheet_name, dtype=object)   # keeps integer / float as in Excel
             return sheet_cache[sheet_name]
 
         for row in records:
@@ -863,6 +1171,7 @@ def generate_single_reports(input_file, config_file, output_folder,
             rules = sheet_rules(inputs, memname.lower())
             append_sheets = inputs["append"].get(memname.lower())
             df = None
+            prebuilt = False
 
             if append_sheets:
                 if text_of(row.get("table_include")).lower() not in YES_WORDS:
@@ -876,12 +1185,14 @@ def generate_single_reports(input_file, config_file, output_folder,
                         else:
                             found.append((s, get_sheet(real)))
                     if found:
-                        df = combine_sheets(memname, found)
-                        first = append_sheets[0].lower()
-                        style_row = row_by_name.get(first, row)
-                        if not has_rules(rules):
-                            rules = sheet_rules(inputs, first)
-                        print(f"    Appended {len(found)} sheet(s) into one table")
+                        df = append_tables(memname, found, inputs)
+                        if df is not None:
+                            first = append_sheets[0].lower()
+                            style_row = row_by_name.get(first, row)
+                            repl_rules = rules["repl"] or sheet_rules(inputs, first)["repl"]
+                            rules = {"drop": set(), "labels": {}, "repl": repl_rules}   # headers are final
+                            prebuilt = True
+                            print(f"    Appended {len(found)} sheet(s) into one table")
 
             if df is None:
                 sheet_name = sheet_lookup.get(memname.lower())
@@ -893,16 +1204,23 @@ def generate_single_reports(input_file, config_file, output_folder,
 
             titles = [text_of(style_row.get(f"title{i}", "")) for i in range(1, 5)]
 
+            decimals = inputs["decimals"]
+            for prefix, d in DECIMAL_EXCEPTIONS.items():
+                if memname.lower().startswith(prefix.lower()):
+                    decimals = d
+
             key = safe_filename(memname).lower()
             jobs[key] = {
                 "name": memname,
                 "df": df,
                 "rules": rules,
-                "coverage": coverage,
+                "coverage": {} if prebuilt else coverage,
                 "titles": titles,
                 "footnotes": get_footnotes(style_row),
                 "page_cnt_title": text_of(style_row.get("page_cnt_title", "")),
                 "fonts": fonts,
+                "digits": inputs["digits"],
+                "decimals": decimals,
                 "stack": text_of(row.get("table_replacement_option", "")) == "2",
             }
             groups.setdefault(group_val, []).append((memname, key))
