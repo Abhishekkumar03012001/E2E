@@ -1340,10 +1340,18 @@ def generate_single_reports(input_file, config_file, output_folder,
             continue
         if target in info and info[target]["pages"]:
             e["pages"] = list(info[target]["pages"])
-            if key not in order:
-                order.append(key)
         else:
             e["missing"] = True
+
+    # in the mapping, joined sheets are listed right after their SCP_CE / USCP_CE row
+    final_order = []
+    for k in order:
+        if info[k].get("absorbed_into"):
+            continue
+        final_order.append(k)
+        final_order += [x for x, e in info.items()
+                        if e.get("absorbed_into") == k and not e["missing"]]
+    order = final_order
 
     # ---------- Step 5: mapping Excel ----------
     order += [k for k, e in info.items() if e["missing"] and k not in order]  # missing at bottom
