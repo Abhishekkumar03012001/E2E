@@ -407,8 +407,12 @@ def parse_filing_inputs(df):
             if decimals.strip().isdigit():
                 rules["decimals"] = int(decimals)
 
-        elif indicator == "append_factor_tab":
-            rules["append"][key] = [s.strip() for s in value.split("|") if s.strip()]
+        elif re.fullmatch(r"append_factor_tab\d*", indicator):      # APPEND_FACTOR_TAB, ...TAB2, ...
+            names = [s.strip() for s in value.split("|") if s.strip()]
+            rules["append"].setdefault(key, [])
+            for s in names:
+                if s.lower() not in [x.lower() for x in rules["append"][key]]:
+                    rules["append"][key].append(s)
 
     for key in rules["repl"]:
         rules["repl"][key].sort(key=lambda t: t[0])
@@ -1166,6 +1170,19 @@ def generate_single_reports(input_file, config_file, output_folder,
             sheet_lookup.setdefault(str(s).strip().lower(), s)
         sheet_cache = {}
 
+        def nn(name):
+            """Name for comparing: lower case, spaces / underscores treated the same."""
+            return re.sub(r"[\s_]+", "_", str(name).strip().lower())
+
+        sheet_lookup_n = {}
+        for s in config.sheet_names:
+            sheet_lookup_n.setdefault(nn(s), s)
+
+        def find_sheet(name):
+            return sheet_lookup.get(str(name).strip().lower()) or sheet_lookup_n.get(nn(name))
+
+        row_by_norm = {nn(k): v for k, v in row_by_name.items()}
+
         def get_sheet(sheet_name):
             if sheet_name not in sheet_cache:
                 sheet_cache[sheet_name] = config.parse(sheet_name, dtype=object)   # keeps integer / float as in Excel
@@ -1173,16 +1190,14 @@ def generate_single_reports(input_file, config_file, output_folder,
 
         # Sheets that are part of an APPEND_FACTOR_TAB table (e.g. all sheets of SCP_CE) must NOT
         # get a page of their own - they only appear inside the joined table of their memname.
-        absorbed = {}       # source sheet (lower) -> memname (lower) of the joined table
+        absorbed = {}       # source name (normalised) -> memname (lower) of the joined table
         for m_low, src_list in inputs["append"].items():
             # memname (e.g. SCP_CE) must be in Filing_tabs with Table_Include = Yes
-            if m_low not in row_by_name or not included(row_by_name[m_low]):
+            if nn(m_low) not in row_by_norm or not included(row_by_norm[nn(m_low)]):
                 continue
-            if not any(s.lower() in sheet_lookup for s in src_list):
-                continue
-            for s in src_list:
-                if s.lower() in sheet_lookup and s.lower() != m_low:
-                    absorbed.setdefault(s.lower(), m_low)
+            for s_name in src_list:
+                if nn(s_name) != nn(m_low):
+                    absorbed.setdefault(nn(s_name), m_low)
 
         for row in records:
 
@@ -1204,9 +1219,9 @@ def generate_single_reports(input_file, config_file, output_folder,
             add_unique(entry["groups"], group_val)
             add_unique(entry["srt"], normalize_group(row.get("srt_tab_id", "")))
 
-            if memname.lower() in absorbed:
-                entry["absorbed_into"] = absorbed[memname.lower()]
-                print(f" Skipping: {memname}  (it is part of the joined table '{absorbed[memname.lower()]}')")
+            if nn(memname) in absorbed:
+                entry["absorbed_into"] = absorbed[nn(memname)]
+                print(f" Skipping: {memname}  (it is part of the joined table '{absorbed[nn(memname)]}')")
                 continue
 
             print(f" Processing: {memname}  (Group_Val = {group_val})")
@@ -1222,7 +1237,7 @@ def generate_single_reports(input_file, config_file, output_folder,
             if append_sheets:
                 found = []
                 for s in append_sheets:
-                    real = sheet_lookup.get(s.lower())
+                    real = find_sheet(s)
                     if real is None:
                         print(f"    WARNING: sheet '{s}' not found in config file - not appended")
                     else:
@@ -1231,14 +1246,14 @@ def generate_single_reports(input_file, config_file, output_folder,
                     df = append_tables(memname, found, inputs)
                     if df is not None:
                         first = append_sheets[0].lower()
-                        first_row = row_by_name.get(first)
+                        first_row = row_by_norm.get(nn(first))
                         repl_rules = rules["repl"] or sheet_rules(inputs, first)["repl"]
                         rules = {"drop": set(), "labels": {}, "repl": repl_rules}   # headers are final
                         prebuilt = True
                         print(f"    Appended {len(found)} sheet(s) into one table")
 
             if df is None:
-                sheet_name = sheet_lookup.get(memname.lower())
+                sheet_name = find_sheet(memname)
                 if sheet_name is None:
                     print(f"    WARNING: no sheet named '{memname}' in config file - SKIPPED")
                     entry["missing"] = True
