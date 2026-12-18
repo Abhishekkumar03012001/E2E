@@ -3,19 +3,19 @@ import os
 import re
 import io
 import copy
-from concurrent.futures import ProcessPoolExecutor
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from pypdf import PdfReader, PdfWriter
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from reportlab.lib.pagesizes import letter
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, PageBreak, Paragraph
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, PageBreak, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
+from reportlab.pdfbase.pdfmetrics import stringWidth
 
 styles = getSampleStyleSheet()
-normal_style = ParagraphStyle(name="NormalSmall", parent=styles["Normal"], fontSize=8, leading=9, alignment=1)
-header_style = ParagraphStyle(name="HeaderSmall", parent=styles["Normal"], fontSize=8, leading=9, alignment=1)
 
 width, height = letter
 
@@ -30,27 +30,46 @@ MAX_PDF_SIZE_MB = 3
 OUTPUT_SUBFOLDER = "Proffs"
 MAPPING_EXCEL_NAME = "PDF_Mapping.xlsx"
 
-# Trailing values made only of 9s (99, 999, 9999 ...) at the BOTTOM of a fixed
-# column are shown as ">previous value". Add any other end markers here,
-# e.g. EXTRA_END_MARKERS = {1000, 100000}
-EXTRA_END_MARKERS = set()
+# Maximum number of columns (fixed + coverage) in one table of a page
+MAX_COLS = 8
+
+# Space (points) between stacked tables when Table_replacement_option = 2
+STACK_GAP = 14
+
+# FONT_OPTION sizes 1..7 are converted to points with this map. A size above 7
+# is used directly as points.   (T=2*n+4 pt: 2 -> 8 pt, 3 -> 10 pt)
+FONT_SIZE_MAP = {1: 6, 2: 8, 3: 10, 4: 12, 5: 14, 6: 16, 7: 18}
 
 # Number of CPU processes used to build PDFs. None = automatic, 1 = no parallel.
 WORKERS = None
+
+YES_WORDS = {"y", "yes", "true", "1"}
+NO_WORDS = {"n", "no", "false", "0"}
 
 
 # ===== HELPERS =====
 def clean_text(x):
     if pd.isna(x):
         return ""
-    return " ".join(str(x).strip().lower().split())
+    return " ".join(str(x).split())     # keeps the Excel upper/lower case
 
 
-def get_fixed_columns(df):
-    for i, col in enumerate(df.columns):
-        if str(col).strip().lower() in ["fire", "risk"]:
-            return list(df.columns[:i])
-    return [df.columns[0]]
+def text_of(v):
+    """Cell -> clean text ('' for empty, 2.0 -> '2')."""
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+def norm_key(s):
+    return re.sub(r"\s+", "_", text_of(s)).lower()
 
 
 def format_value(val):
@@ -68,68 +87,6 @@ def transform_display(val):
         return str(int_val)
     except (ValueError, TypeError, OverflowError):
         return str(val)
-
-
-def whole_number(val):
-    try:
-        f = float(val)
-        return int(f) if f.is_integer() else None
-    except (ValueError, TypeError, OverflowError):
-        return None
-
-
-def is_end_marker(n):
-    if n is None:
-        return False
-    return n in EXTRA_END_MARKERS or (n > 9 and set(str(n)) == {"9"})
-
-
-def format_fixed_column(values):
-    """
-    Display text for one fixed column. Only the LAST rows are changed:
-    1,2,...,11,99,99  ->  1,2,...,11,>11,>11
-    """
-    shown = [transform_display(v) for v in values]
-
-    end = len(values)
-    while end > 0 and str(values[end - 1]).strip() == "":   # ignore blank bottom rows
-        end -= 1
-
-    start = end
-    while start > 0 and is_end_marker(whole_number(values[start - 1])):
-        start -= 1
-
-    if start == end or start == 0:
-        return shown
-
-    prev = whole_number(values[start - 1])
-    if prev is None or prev < -10:
-        return shown
-
-    # a single natural 99 right after 98 is a real value, not a marker
-    if end - start == 1 and whole_number(values[start]) - prev == 1:
-        return shown
-
-    shown[start:end] = [f">{prev}"] * (end - start)
-    return shown
-
-
-def format_date(val):
-    try:
-        return pd.to_datetime(val).strftime("%m/%d/%Y")
-    except Exception:
-        return str(val)
-
-
-def parse_footnote(text):
-    left   = re.search(r'left\s*"([^"]*)"',   text)
-    center = re.search(r'center\s*"([^"]*)"', text)
-    right  = re.search(r'right\s*"([^"]*)"',  text)
-    return (
-        left.group(1).strip()   if left   else "",
-        center.group(1).strip() if center else "",
-        right.group(1).strip()  if right  else ""
-    )
 
 
 def normalize_group(val):
@@ -151,26 +108,294 @@ def safe_filename(name):
     return name or "unnamed"
 
 
-# ===== HEADER / FOOTER =====
-def make_page_drawer(titles, version_text, footer_center, footer_right, page_cnt_title):
+def esc(val):
+    return str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+
+# ===== FOOTNOTES =====
+# Format:  -J=left "Effective: INTRO" j=center j=right"Coverage F"
+JTOKEN = re.compile(r'j\s*=\s*(left|center|centre|right)\s*(?:["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d])?',
+                    re.I)
+
+
+def parse_footnote(text):
+    out = {"left": "", "center": "", "right": ""}
+    found = False
+    for m in JTOKEN.finditer(text):
+        found = True
+        side = m.group(1).lower().replace("centre", "center")
+        out[side] = (m.group(2) or "").strip()
+
+    if not found:       # old format:  left "..." center "..." right "..."
+        for side in out:
+            m = re.search(side + r'\s*"([^"]*)"', text, re.I)
+            if m:
+                out[side] = m.group(1).strip()
+    return out["left"], out["center"], out["right"]
+
+
+def get_footnotes(row):
+    """footnote1, footnote2, ... of one Filing_tabs row. Empty ones are ignored."""
+    numbers = sorted(int(m.group(1)) for k in row
+                     for m in [re.fullmatch(r"footnote(\d+)", str(k))] if m)
+    result = []
+    for n in numbers:
+        raw = text_of(row.get(f"footnote{n}"))
+        if not raw:
+            continue
+        left, center, right = parse_footnote(raw)
+        if left or center or right:
+            result.append((left, center, right))
+    return result
+
+
+# ===== FONTS (FONT_OPTION rows) =====
+FONT_FILES = {
+    "helvetica": ("Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"),
+    "times":     ("Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"),
+    "courier":   ("Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"),
+}
+
+
+def resolve_font(face, weight, style, size, default):
+    """-> (reportlab font name, size in points)."""
+    default_name, default_size = default
+    if face or weight or style:
+        family = "times" if "times" in face.lower() else "courier" if "courier" in face.lower() else "helvetica"
+        bold = "bold" in weight.lower()
+        italic = style.lower() in ("italic", "oblique")
+        name = FONT_FILES[family][int(bold) + 2 * int(italic)]
+    else:
+        name = default_name
+
+    try:
+        n = float(size)
+        points = FONT_SIZE_MAP.get(round(n), n) if n <= 7 else n
+        if points <= 0:
+            points = default_size
+    except (ValueError, TypeError):
+        points = default_size
+    return name, points
+
+
+def resolve_fonts(font_options):
+    """font_options: {'T_FACE': 'Arial', ...}  ->  {'T': (name, size), 'F': ..., 'B': ...}"""
+    defaults = {"T": ("Helvetica-Bold", 10), "F": ("Helvetica", 8), "B": ("Helvetica-Bold", 8)}
+    fonts = {}
+    for k, default in defaults.items():
+        fonts[k] = resolve_font(font_options.get(f"{k}_FACE", ""), font_options.get(f"{k}_WEIGHT", ""),
+                                font_options.get(f"{k}_STYLE", ""), font_options.get(f"{k}_SIZE", ""),
+                                default)
+        if not any(font_options.get(f"{k}_{a}") for a in ("FACE", "WEIGHT", "STYLE")):
+            fonts[k] = (default[0], fonts[k][1])
+    return fonts
+
+
+# ===== FILING_INPUTS SHEET =====
+DATA_REPL = re.compile(r'^\s*"?(?P<old>[^"=]*?)"?\s*=\s*"?(?P<new>.*?)"?\s*$')
+
+
+def parse_filing_inputs(df):
+    """
+    Reads the Filing_Inputs sheet (INDICATOR, INDICATOR_ID, INDICATOR_VALUE, ...).
+    Everything is case-insensitive.
+    """
+    rules = {"coverage": {}, "drop": {}, "labels": {}, "repl": {}, "fonts": {}, "append": {}}
+    if df is None:
+        return rules
+
+    df = df.copy()
+    df.columns = [norm_key(c) for c in df.columns]
+    for need in ("indicator", "indicator_id", "indicator_value"):
+        if need not in df.columns:
+            raise ValueError(f"Column '{need.upper()}' not found in Filing_Inputs. Columns: {list(df.columns)}")
+
+    for rec in df.to_dict("records"):
+        indicator = norm_key(rec.get("indicator"))
+        ident = text_of(rec.get("indicator_id"))
+        value = text_of(rec.get("indicator_value"))
+        if not indicator or not ident:
+            continue
+        key = ident.lower()
+
+        if indicator == "coverage_list":
+            rules["coverage"][key] = value.lower() not in NO_WORDS
+
+        elif indicator == "drop_column":
+            for part in re.split(r"[|,;\s]+", value):
+                if part.isdigit():
+                    rules["drop"].setdefault(key, set()).add(int(part))
+
+        elif indicator == "update_label":
+            pos, _, label = value.partition("|")
+            if pos.strip().isdigit():
+                rules["labels"].setdefault(key, {})[int(pos)] = label.strip()
+
+        elif indicator == "font_option":
+            rules["fonts"][ident.upper()] = value
+
+        elif indicator == "data_replacement":
+            var, _, rest = value.replace("\u201c", '"').replace("\u201d", '"').partition("|")
+            m = DATA_REPL.match(rest)
+            if m:
+                number = re.search(r"\d+", var)
+                rules["repl"].setdefault(key, []).append(
+                    (int(number.group()) if number else 0, var.strip(), m.group("old").strip(), m.group("new")))
+            else:
+                print(f"    WARNING: cannot read DATA_REPLACEMENT value '{value}' of {ident}")
+
+        elif indicator == "append_factor_tab":
+            rules["append"][key] = [s.strip() for s in value.split("|") if s.strip()]
+
+    for key in rules["repl"]:
+        rules["repl"][key].sort(key=lambda t: t[0])
+    return rules
+
+
+def sheet_rules(rules, name_lower):
+    return {
+        "drop":   rules["drop"].get(name_lower, set()),
+        "labels": rules["labels"].get(name_lower, {}),
+        "repl":   rules["repl"].get(name_lower, []),
+    }
+
+
+def has_rules(r):
+    return bool(r["drop"] or r["labels"] or r["repl"])
+
+
+# ===== COLUMN PREPARATION (inside the worker) =====
+def same_value(cell, old):
+    if cell == old:
+        return True
+    try:
+        return float(cell) == float(old)
+    except (ValueError, TypeError):
+        return False
+
+
+def prepare_columns(df, rules, coverage):
+    """
+    Returns ([(label, texts, is_fixed), ...] fixed columns first, replacement report).
+      - COVERAGE_LIST: listed columns are NOT fixed (shown only when Y); all others are fixed.
+        Without a COVERAGE_LIST the old rule is used (columns before 'fire' / 'risk' are fixed).
+      - DROP_COLUMN / UPDATE_LABEL use the column position (1 = first column of the sheet).
+      - DATA_REPLACEMENT is applied to fixed columns only.
+    """
+    df = df.map(clean_text) if hasattr(df, "map") else df.applymap(clean_text)
+    n = df.shape[1]
+    labels0 = [str(c) for c in df.columns]
+
+    if coverage:
+        fixed_idx = None
+    else:
+        fixed_idx = {0}
+        for i, c in enumerate(labels0):
+            if c.strip().lower() in ("fire", "risk"):
+                fixed_idx = set(range(i))
+                break
+
+    fixed_cols, other_cols = [], []
+    counts = {}
+    repl = rules["repl"]
+
+    for i in range(n):
+        if (i + 1) in rules["drop"]:
+            continue
+
+        name = labels0[i].strip().lower()
+        if coverage:
+            if name in coverage:
+                if not coverage[name]:
+                    continue                    # coverage column marked N
+                is_fixed = False
+            else:
+                is_fixed = True
+        else:
+            is_fixed = i in fixed_idx
+
+        label = rules["labels"].get(i + 1, labels0[i])
+        values = df.iloc[:, i].tolist()
+
+        if is_fixed:
+            texts = [transform_display(v) for v in values]
+            if repl:
+                for j, v in enumerate(values):
+                    for var, var_name, old, new in repl:
+                        if same_value(v, old):
+                            texts[j] = new
+                            k = (var_name, label, old, new)
+                            counts[k] = counts.get(k, 0) + 1
+                            break
+            fixed_cols.append((label, texts, True))
+        else:
+            other_cols.append((label, [format_value(v) for v in values], False))
+
+    report = [{"Rule": k[0], "Column": k[1], "Excel Value": k[2], "Shown In PDF": k[3], "Rows": c}
+              for k, c in counts.items()]
+    used = {(r["Rule"], r["Excel Value"]) for r in report}
+    for var, var_name, old, new in repl:        # rules that matched nothing
+        if (var_name, old) not in used:
+            report.append({"Rule": var_name, "Column": "", "Excel Value": old, "Shown In PDF": new, "Rows": 0})
+
+    return fixed_cols + other_cols, report
+
+
+# ===== HEADER / FOOTER =====
+def fit_header(label, col_width, base_style):
+    """
+    Keep a ONE-WORD column header on a single line.
+    Returns (style, left/right padding). First the padding is reduced; only if the
+    word is still too wide, the font of that header cell is made a bit smaller.
+    """
+    words = str(label).split()
+    if len(words) != 1:
+        return base_style, 4
+
+    text_width = stringWidth(words[0], base_style.fontName, base_style.fontSize)
+    if text_width <= col_width - 8:
+        return base_style, 4
+    if text_width <= col_width - 2:
+        return base_style, 1
+
+    size = int(base_style.fontSize * (col_width - 2) / text_width * 10) / 10
+    size = max(size, 5)    # never smaller than 5 pt
+    return ParagraphStyle(name=f"{base_style.name}Fit{size}", parent=base_style, fontSize=size), 1
+
+
+def make_page_drawer(titles, footnotes, page_cnt_title, fonts):
+    """
+    titles    : header lines (font T)
+    footnotes : [(left, center, right), ...] - footnote1 is the top footer line,
+                the page counter is always the last line.
+    """
     page_counter = {"count": 0}
-    effective = f"Effective: {format_date(version_text)}"   # computed once, not per page
+    title_font, title_size = fonts["T"]
+    foot_font, foot_size = fonts["F"]
+    title_lead = title_size + 3
+    foot_gap = foot_size + 2
+    n = len(footnotes)
 
     def draw_page(canvas, doc):
         page_counter["count"] += 1
 
-        canvas.setFont("Helvetica-Bold", 10)
+        canvas.setFont(title_font, title_size)
         y = height - 30
         for t in titles:
             if t:
                 canvas.drawCentredString(width / 2, y, str(t))
-                y -= 13
+                y -= title_lead
 
-        canvas.setFont("Helvetica", 8)
-        canvas.drawString(40, 35, effective)
-        canvas.drawCentredString(width / 2, 35, footer_center or "")
-        canvas.drawRightString(width - 40, 35, footer_right)
+        canvas.setFont(foot_font, foot_size)
+        for k, (left, center, right) in enumerate(footnotes):
+            y = 35 + (n - 1 - k) * foot_gap
+            if left:
+                canvas.drawString(40, y, left)
+            if center:
+                canvas.drawCentredString(width / 2, y, center)
+            if right:
+                canvas.drawRightString(width - 40, y, right)
+
         canvas.drawRightString(width - 40, 20, f"{page_cnt_title} {page_counter['count']}")
 
     return draw_page
@@ -187,34 +412,39 @@ TABLE_STYLE = TableStyle([
 ])
 
 
-def build_pdf(df, target, drawer, fixed_cols):
+def make_style(tag, font):
+    name, size = font
+    return ParagraphStyle(name=f"{tag}-{name}-{size}", parent=styles["Normal"], fontName=name,
+                          fontSize=size, leading=size + 1, alignment=1)
+
+
+def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
+    """
+    cols: [(label, texts, is_fixed), ...]   fixed columns first.
+    stack_tables: Table_replacement_option = 2 -> if all split tables fit together
+                  on ONE page, they are placed under each other on that page.
+    """
+    foot_gap = fonts["F"][1] + 2
+    top_margin = max(110, 30 + (fonts["T"][1] + 3) * 4 + 20)
+    bottom_margin = 55 + foot_gap * max(0, n_footnotes - 1)
 
     doc = SimpleDocTemplate(
         target,
         pagesize=letter,
         leftMargin=40, rightMargin=40,
-        topMargin=110,
-        bottomMargin=55
+        topMargin=top_margin,
+        bottomMargin=bottom_margin
     )
 
+    body_style = make_style("Body", fonts["F"])
+    head_style = make_style("Head", fonts["B"])
+
     elements = []
-    max_cols = 8
 
-    display_cols = list(df.columns)
-    fixed_cols = [c for c in fixed_cols if c in display_cols]
-    scrollable_cols = [c for c in display_cols if c not in fixed_cols]
-
+    fixed = [i for i, c in enumerate(cols) if c[2]]
+    scrollable = [i for i, c in enumerate(cols) if not c[2]]
+    n_rows = len(cols[0][1]) if cols else 0
     usable_height = doc.height - 15
-    n_rows = len(df)
-
-    # format every column ONCE
-    text = {}
-    for col in display_cols:
-        values = df[col].tolist()
-        if col in fixed_cols:
-            text[col] = format_fixed_column(values)
-        else:
-            text[col] = [format_value(v) for v in values]
 
     # caches: each distinct text is parsed and measured only once
     para_cache = {}
@@ -227,93 +457,166 @@ def build_pdf(df, target, drawer, fixed_cols):
             proto = para_cache[key] = Paragraph(markup, style)
         return copy.copy(proto)
 
-    def body_markup(val):
-        return val.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-    def cell_height(markup, style, col_width):
-        key = (markup, style.name, col_width)
+    def cell_height(markup, style, col_width, pad=4):
+        key = (markup, style.name, col_width, pad)
         h = height_cache.get(key)
         if h is None:
-            h = paragraph(markup, style).wrap(col_width - 8, usable_height)[1] + 4
+            h = paragraph(markup, style).wrap(col_width - 2 * pad, usable_height)[1] + 4
             height_cache[key] = h
         return h
 
     # column chunks + the height of every row, computed once
-    step = max_cols - len(fixed_cols)
+    if scrollable:
+        step = max(1, MAX_COLS - len(fixed))
+        index_chunks = [fixed + scrollable[i:i + step] for i in range(0, len(scrollable), step)]
+    elif fixed:
+        index_chunks = [fixed]
+    else:
+        index_chunks = []
+
     chunks = []
-    for i in range(0, len(scrollable_cols), step):
-        columns = fixed_cols + scrollable_cols[i:i + step]
-        col_width = 70 if len(columns) < 5 else doc.width / len(columns)
-        head_h = max(cell_height(f"<b>{c}</b>", header_style, col_width) for c in columns)
+    for idxs in index_chunks:
+        col_width = 70 if len(idxs) < 5 else doc.width / len(idxs)
+        heads = []
+        for i in idxs:
+            style, pad = fit_header(cols[i][0], col_width, head_style)
+            heads.append((esc(cols[i][0]), style, pad))
+        head_h = max(cell_height(m, s, col_width, p) for m, s, p in heads)
         row_h = [
-            max(cell_height(body_markup(text[c][r]), normal_style, col_width) for c in columns)
+            max(cell_height(esc(cols[i][1][r]), body_style, col_width) for i in idxs)
             for r in range(n_rows)
         ]
-        chunks.append((columns, col_width, head_h, row_h))
+        chunks.append({"idxs": idxs, "w": col_width, "heads": heads, "head_h": head_h, "row_h": row_h})
 
-    def last_row_that_fits(head_h, row_h, row_start):
-        total = head_h
+    def make_table(ch, a, b):
+        data = [[paragraph(m, s) for m, s, _ in ch["heads"]]]
+        for r in range(a, b):
+            data.append([paragraph(esc(cols[i][1][r]), body_style) for i in ch["idxs"]])
+
+        table = Table(data,
+                      colWidths=[ch["w"]] * len(ch["idxs"]),
+                      rowHeights=[ch["head_h"]] + ch["row_h"][a:b],
+                      hAlign="CENTER", splitByRow=1, repeatRows=1)
+        table.setStyle(TABLE_STYLE)
+        for k, (_, _, pad) in enumerate(ch["heads"]):
+            if pad != 4:   # header cell only
+                table.setStyle(TableStyle([
+                    ("LEFTPADDING",  (k, 0), (k, 0), pad),
+                    ("RIGHTPADDING", (k, 0), (k, 0), pad),
+                ]))
+        return table
+
+    def last_row_that_fits(ch, row_start):
+        total = ch["head_h"]
         row_end = row_start
         while row_end < n_rows:
-            total += row_h[row_end]
+            total += ch["row_h"][row_end]
             if total > usable_height:
                 break
             row_end += 1
         return row_end
 
-    row_start = 0
-    while row_start < n_rows:
-
-        row_end = n_rows
-        for _, _, head_h, row_h in chunks:
-            row_end = min(row_end, last_row_that_fits(head_h, row_h, row_start))
-
-        if row_end <= row_start:
-            row_end = row_start + 1
-
-        for columns, col_width, head_h, row_h in chunks:
-            data = [[paragraph(f"<b>{c}</b>", header_style) for c in columns]]
-            for r in range(row_start, row_end):
-                data.append([paragraph(body_markup(text[c][r]), normal_style) for c in columns])
-
-            table = Table(data,
-                          colWidths=[col_width] * len(columns),
-                          rowHeights=[head_h] + row_h[row_start:row_end],
-                          hAlign="LEFT", splitByRow=1, repeatRows=1)
-            table.setStyle(TABLE_STYLE)
-
-            elements.append(table)
+    stacked = False
+    if stack_tables and len(chunks) > 1:
+        total = sum(c["head_h"] + sum(c["row_h"]) for c in chunks) + STACK_GAP * (len(chunks) - 1)
+        if total <= usable_height:
+            for k, ch in enumerate(chunks):
+                if k:
+                    elements.append(Spacer(1, STACK_GAP))
+                elements.append(make_table(ch, 0, n_rows))
             elements.append(PageBreak())
+            stacked = True
 
-        row_start = row_end
+    if not stacked:
+        row_start = 0
+        while row_start < n_rows:
+            row_end = n_rows
+            for ch in chunks:
+                row_end = min(row_end, last_row_that_fits(ch, row_start))
+
+            if row_end <= row_start:
+                row_end = row_start + 1
+
+            for ch in chunks:
+                elements.append(make_table(ch, row_start, row_end))
+                elements.append(PageBreak())
+
+            row_start = row_end
+
+    if not elements:
+        elements.append(Spacer(1, 1))
 
     doc.build(elements, onFirstPage=drawer, onLaterPages=drawer)
 
 
 def build_one(job):
-    """Worker: build one memname PDF in memory. Returns (bytes, page_count)."""
-    df, fixed_cols, drawer_args = job
-    df = df.map(clean_text) if hasattr(df, "map") else df.applymap(clean_text)
+    """Worker: build one memname PDF in memory. Returns (bytes, page_count, replacement report)."""
+    cols, report = prepare_columns(job["df"], job["rules"], job["coverage"])
     buf = io.BytesIO()
-    build_pdf(df, buf, make_page_drawer(*drawer_args), fixed_cols)
+    drawer = make_page_drawer(job["titles"], job["footnotes"], job["page_cnt_title"], job["fonts"])
+    build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"])
     data = buf.getvalue()
-    return data, len(PdfReader(io.BytesIO(data)).pages)
+    return data, len(PdfReader(io.BytesIO(data)).pages), report
+
+
+def fmt_time(seconds):
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
+
+
+class Progress:
+    """One updating line: PDFs done, % of work done, time used and time left."""
+
+    def __init__(self, jobs):
+        # big sheets take longer, so each PDF is weighted by its number of cells
+        self.weight = {k: job["df"].size + 200 for k, job in jobs.items()}
+        self.total = sum(self.weight.values())
+        self.count = len(jobs)
+        self.done = 0
+        self.work = 0
+        self.start = time.time()
+
+    def update(self, key):
+        self.done += 1
+        self.work += self.weight[key]
+        used = time.time() - self.start
+        left = used * (self.total - self.work) / self.work
+        line = (f" Built {self.done} of {self.count} PDFs | {100 * self.work / self.total:.0f}% "
+                f"| used {fmt_time(used)} | about {fmt_time(left)} left | {key}")
+        print(line.ljust(110), end="\r", flush=True)
+        if self.done == self.count:
+            print()
 
 
 def build_all(jobs, workers):
-    """jobs: {key: job}. Returns {key: (bytes, page_count)}."""
+    """jobs: {key: job}. Returns {key: (bytes, page_count, report)}."""
     keys = list(jobs)
+    if not keys:
+        return {}
     workers = workers or os.cpu_count() or 1
     workers = min(workers, len(keys), 61)   # 61 = Windows limit
 
     if workers > 1:
         try:
+            progress = Progress(jobs)
+            results = {}
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                return dict(zip(keys, pool.map(build_one, [jobs[k] for k in keys])))
+                futures = {pool.submit(build_one, jobs[k]): k for k in keys}
+                for future in as_completed(futures):
+                    k = futures[future]
+                    results[k] = future.result()
+                    progress.update(k)
+            return results
         except BrokenProcessPool:
-            print(" Parallel mode not available here - running one by one")
+            print("\n Parallel mode not available here - running one by one")
 
-    return {k: build_one(jobs[k]) for k in keys}
+    progress = Progress(jobs)
+    results = {}
+    for k in keys:
+        results[k] = build_one(jobs[k])
+        progress.update(k)
+    return results
 
 
 # ===== MERGING WITH SIZE LIMIT =====
@@ -383,6 +686,7 @@ def split_into_parts(items, max_bytes):
 
 # ===== MAPPING EXCEL (one row per memname) =====
 MAPPING_COLUMNS = ["Group_Val", "SRT_TAB_ID", "MemName", "PDF Name", "Start Page", "End Page", "PDF Part"]
+REPLACED_COLUMNS = ["MemName", "Rule", "Column", "Excel Value", "Shown In PDF", "Rows"]
 
 MISSING_TEXT = "NOT CREATED - sheet not found in config file"
 
@@ -401,7 +705,7 @@ def add_unique(lst, value):
         lst.append(value)
 
 
-def save_mapping_excel(rows, path):
+def save_mapping_excel(rows, path, replaced):
     df = pd.DataFrame(rows, columns=MAPPING_COLUMNS + ["Missing"])
     missing_flags = df["Missing"].tolist()
     df = df[MAPPING_COLUMNS]
@@ -442,6 +746,41 @@ def save_mapping_excel(rows, path):
 
         ws.freeze_panes = "A2"
 
+        # second sheet: DATA_REPLACEMENT rules and how often they were used
+        pd.DataFrame(replaced, columns=REPLACED_COLUMNS).to_excel(
+            writer, index=False, sheet_name="Replaced_Values")
+        rs = writer.sheets["Replaced_Values"]
+        for cell in rs[1]:
+            cell.font = Font(bold=True)
+            cell.fill = header_fill
+            cell.border = border
+        for idx, col_cells in enumerate(rs.columns, start=1):
+            longest = max(len(str(c.value)) for c in col_cells if c.value is not None)
+            rs.column_dimensions[get_column_letter(idx)].width = longest + 4
+        rs.freeze_panes = "A2"
+
+
+# ===== READING THE INPUT WORKBOOK =====
+def pick_sheet(names_lower, candidates):
+    for c in candidates:
+        if c in names_lower:
+            return names_lower[c]
+    return None
+
+
+def combine_sheets(name, dfs):
+    """APPEND_FACTOR_TAB: the rows of all sheets are put under each other (same headers)."""
+    first = dfs[0][1]
+    parts = [first]
+    for sheet, d in dfs[1:]:
+        if d.shape[1] != first.shape[1]:
+            print(f"    WARNING: sheet '{sheet}' has a different number of columns than '{dfs[0][0]}' - NOT appended")
+            continue
+        d = d.copy()
+        d.columns = first.columns
+        parts.append(d)
+    return pd.concat(parts, ignore_index=True)
+
 
 # ===== MAIN FUNCTION =====
 def generate_single_reports(input_file, config_file, output_folder,
@@ -454,11 +793,37 @@ def generate_single_reports(input_file, config_file, output_folder,
     final_folder = os.path.join(output_folder, OUTPUT_SUBFOLDER)
     os.makedirs(final_folder, exist_ok=True)
 
-    input_df = pd.read_excel(input_file, sheet_name="Filing_tabs")
-    input_df.columns = input_df.columns.str.strip().str.lower()
+    with pd.ExcelFile(input_file) as xin:
+        names = {str(s).strip().lower(): s for s in xin.sheet_names}
+        tabs_sheet = pick_sheet(names, ("filing_tabs", "filling_tabs"))
+        if tabs_sheet is None:
+            raise ValueError(f"Sheet 'Filing_tabs' not found in input file. Sheets: {xin.sheet_names}")
+        inputs_sheet = pick_sheet(names, ("filing_inputs", "filling_inputs"))
+        input_df = xin.parse(tabs_sheet)
+        inputs_df = xin.parse(inputs_sheet) if inputs_sheet else None
 
+    if inputs_sheet is None:
+        print(" WARNING: sheet 'Filing_Inputs' not found - default fonts, old fixed-column rule")
+
+    input_df.columns = input_df.columns.str.strip().str.lower()
     if "group_val" not in input_df.columns:
-        raise ValueError(f"'Group_Val' column not found in Filing_tabs. Columns: {list(input_df.columns)}")
+        if "tabrep_string" in input_df.columns:      # same purpose as Group_Val
+            input_df["group_val"] = input_df["tabrep_string"]
+            print(" Group_Val column not found - using Tabrep_string instead")
+        else:
+            raise ValueError("Neither 'Group_Val' nor 'Tabrep_string' column found in Filing_tabs. "
+                             f"Columns: {list(input_df.columns)}")
+
+    inputs = parse_filing_inputs(inputs_df)
+    fonts = resolve_fonts(inputs["fonts"])
+    coverage = inputs["coverage"]
+
+    records = input_df.to_dict("records")
+    row_by_name = {}
+    for rec in records:
+        m = str(rec.get("memname", "")).strip()
+        if m and m.lower() != "nan":
+            row_by_name[m.lower()] = rec
 
     groups = {}     # group_val -> [(memname, job_key)], order of first appearance kept
     jobs = {}       # job_key -> data needed to build that PDF
@@ -471,7 +836,12 @@ def generate_single_reports(input_file, config_file, output_folder,
             sheet_lookup.setdefault(str(s).strip().lower(), s)
         sheet_cache = {}
 
-        for row in input_df.to_dict("records"):
+        def get_sheet(sheet_name):
+            if sheet_name not in sheet_cache:
+                sheet_cache[sheet_name] = config.parse(sheet_name).fillna("")
+            return sheet_cache[sheet_name]
+
+        for row in records:
 
             memname = str(row.get("memname", "")).strip()
             if not memname or memname.lower() == "nan":
@@ -488,23 +858,53 @@ def generate_single_reports(input_file, config_file, output_folder,
 
             print(f" Processing: {memname}  (Group_Val = {group_val})")
 
-            sheet_name = sheet_lookup.get(memname.lower())
-            if sheet_name is None:
-                print(f"    WARNING: no sheet named '{memname}' in config file - SKIPPED")
-                entry["missing"] = True
-                continue
+            # ----- APPEND_FACTOR_TAB (e.g. SCP_CE / USCP_CE) -----
+            style_row = row           # row that gives headers and footers
+            rules = sheet_rules(inputs, memname.lower())
+            append_sheets = inputs["append"].get(memname.lower())
+            df = None
 
-            if sheet_name not in sheet_cache:
-                sheet_cache[sheet_name] = config.parse(sheet_name).fillna("")
-            df = sheet_cache[sheet_name]
+            if append_sheets:
+                if text_of(row.get("table_include")).lower() not in YES_WORDS:
+                    print("    Table_Include is not Yes - APPEND_FACTOR_TAB skipped")
+                else:
+                    found = []
+                    for s in append_sheets:
+                        real = sheet_lookup.get(s.lower())
+                        if real is None:
+                            print(f"    WARNING: sheet '{s}' not found in config file - not appended")
+                        else:
+                            found.append((s, get_sheet(real)))
+                    if found:
+                        df = combine_sheets(memname, found)
+                        first = append_sheets[0].lower()
+                        style_row = row_by_name.get(first, row)
+                        if not has_rules(rules):
+                            rules = sheet_rules(inputs, first)
+                        print(f"    Appended {len(found)} sheet(s) into one table")
 
-            titles = [str(row.get(f"title{i}", "")) for i in range(1, 5)]
-            _, center, right = parse_footnote(str(row.get("footnote1", "")))
-            drawer_args = (titles, str(row.get("version_current", "")), center, right,
-                           str(row.get("page_cnt_title", "")))
+            if df is None:
+                sheet_name = sheet_lookup.get(memname.lower())
+                if sheet_name is None:
+                    print(f"    WARNING: no sheet named '{memname}' in config file - SKIPPED")
+                    entry["missing"] = True
+                    continue
+                df = get_sheet(sheet_name)
+
+            titles = [text_of(style_row.get(f"title{i}", "")) for i in range(1, 5)]
 
             key = safe_filename(memname).lower()
-            jobs[key] = (df, get_fixed_columns(df), drawer_args)
+            jobs[key] = {
+                "name": memname,
+                "df": df,
+                "rules": rules,
+                "coverage": coverage,
+                "titles": titles,
+                "footnotes": get_footnotes(style_row),
+                "page_cnt_title": text_of(style_row.get("page_cnt_title", "")),
+                "fonts": fonts,
+                "stack": text_of(row.get("table_replacement_option", "")) == "2",
+            }
             groups.setdefault(group_val, []).append((memname, key))
 
     # ---------- Step 2: build the PDFs (in parallel) ----------
@@ -513,9 +913,9 @@ def generate_single_reports(input_file, config_file, output_folder,
 
     # ---------- Step 3: merge per group (max size enforced) ----------
     all_parts = []
-    for group_val, members in groups.items():
-        print(f" Merging Group_Val = {group_val} ({len(members)} memname(s))")
-        items = [(memname, *built[key]) for memname, key in members]
+    for group_no, (group_val, members) in enumerate(groups.items(), start=1):
+        print(f" Merging group {group_no} of {len(groups)}: Group_Val = {group_val} ({len(members)} memname(s))")
+        items = [(memname, *built[key][:2]) for memname, key in members]
         all_parts.extend(split_into_parts(items, max_bytes))
 
     # ---------- Step 4: write files, record page ranges ----------
@@ -529,7 +929,7 @@ def generate_single_reports(input_file, config_file, output_folder,
         with open(final_path, "wb") as f:
             _build_writer(segments).write(f)
         all_pdfs.append(final_path)
-        print(f"    Saved: {final_path}  ({os.path.getsize(final_path) / 1024 / 1024:.2f} MB)")
+        print(f"    Saved {file_no} of {total_files}: {final_path}  ({os.path.getsize(final_path) / 1024 / 1024:.2f} MB)")
 
         page = 1
         for memname, _, pages in segments:
@@ -558,8 +958,13 @@ def generate_single_reports(input_file, config_file, output_folder,
             "Missing":    missing,
         })
 
+    replaced = []
+    for key, (_, _, report) in built.items():
+        for r in report:
+            replaced.append({"MemName": jobs[key]["name"], **r})
+
     mapping_path = os.path.join(final_folder, MAPPING_EXCEL_NAME)
-    save_mapping_excel(mapping_rows, mapping_path)
+    save_mapping_excel(mapping_rows, mapping_path, replaced)
     print(f"\n Mapping sheet saved: {mapping_path}")
 
     print(" DONE")
