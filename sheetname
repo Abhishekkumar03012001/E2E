@@ -66,6 +66,12 @@ APPEND_LAYOUT = {"SCP_CE": "rows", "USCP_CE": "columns"}
 # Headers of the joined table, used when no UPDATE_LABEL row (INDICATOR_ID = the memname) gives them
 APPEND_DEFAULT_LABELS = {"SCP_CE": ("Coverage", "Rate per 100"), "USCP_CE": ("Coverage",)}
 
+# Last header line (title) of the joined page. It is used when the memname's own row in
+# Filing_tabs has no title1..title4 text. (The other header lines are taken from the first
+# appended sheet, only its last line is replaced by this text.)
+APPEND_DEFAULT_TITLES = {"SCP_CE": "Valuable Articles - Scheduled",
+                         "USCP_CE": "Valuable Articles - Unscheduled"}
+
 # Number of CPU processes used to build PDFs. None = automatic, 1 = no parallel.
 WORKERS = None
 
@@ -199,10 +205,10 @@ def parse_footnote(text):
 
 def get_footnotes(row):
     """footnote1, footnote2, ... of one Filing_tabs row. Empty ones are ignored."""
-    numbers = sorted(int(m.group(1)) for k in row
-                     for m in [re.fullmatch(r"footnote(\d+)", str(k))] if m)
+    nums = sorted(int(m.group(1)) for k in row
+                  for m in [re.fullmatch(r"footnote(\d+)", str(k))] if m)
     result = []
-    for n in numbers:
+    for n in nums:
         raw = text_of(row.get(f"footnote{n}"))
         if not raw:
             continue
@@ -210,6 +216,11 @@ def get_footnotes(row):
         if left or center or right:
             result.append((left, center, right))
     return result
+
+
+def get_titles(row):
+    """title1..title4 of one Filing_tabs row."""
+    return [text_of(row.get(f"title{i}", "")) for i in range(1, 5)]
 
 
 # ===== FONTS (FONT_OPTION rows) =====
@@ -617,6 +628,7 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
         return h
 
     # column chunks + the height of every row, computed once
+    # (a table holds up to MAX_COLS columns: fixed columns + coverage columns)
     if scrollable:
         step = max(1, MAX_COLS - len(fixed))
         index_chunks = [fixed + scrollable[i:i + step] for i in range(0, len(scrollable), step)]
@@ -923,7 +935,7 @@ def save_mapping_excel(rows, path, replaced):
             cell.fill = header_fill
             cell.border = border
         for idx, col_cells in enumerate(rs.columns, start=1):
-            longest = max(len(str(c.value)) for c in col_cells if c.value is not None)
+            longest = max((len(str(c.value)) for c in col_cells if c.value is not None), default=0)
             rs.column_dimensions[get_column_letter(idx)].width = longest + 4
         rs.freeze_panes = "A2"
 
@@ -1149,6 +1161,19 @@ def generate_single_reports(input_file, config_file, output_folder,
                 sheet_cache[sheet_name] = config.parse(sheet_name, dtype=object)   # keeps integer / float as in Excel
             return sheet_cache[sheet_name]
 
+        # Sheets that are part of an APPEND_FACTOR_TAB table (e.g. all sheets of SCP_CE) must NOT
+        # get a page of their own - they only appear inside the joined table of their memname.
+        absorbed = {}       # source sheet (lower) -> memname (lower) of the joined table
+        for m_low, src_list in inputs["append"].items():
+            group_row = row_by_name.get(m_low)
+            if group_row is None or text_of(group_row.get("table_include")).lower() not in YES_WORDS:
+                continue
+            if not any(s.lower() in sheet_lookup for s in src_list):
+                continue
+            for s in src_list:
+                if s.lower() in sheet_lookup and s.lower() != m_low:
+                    absorbed.setdefault(s.lower(), m_low)
+
         for row in records:
 
             memname = str(row.get("memname", "")).strip()
@@ -1160,9 +1185,15 @@ def generate_single_reports(input_file, config_file, output_folder,
                 group_val = memname  # no group value -> its own group
 
             entry = info.setdefault(memname.lower(), {
-                "name": memname, "groups": [], "srt": [], "pages": [], "missing": False})
+                "name": memname, "groups": [], "srt": [], "pages": [], "missing": False,
+                "absorbed_into": None})
             add_unique(entry["groups"], group_val)
             add_unique(entry["srt"], normalize_group(row.get("srt_tab_id", "")))
+
+            if memname.lower() in absorbed:
+                entry["absorbed_into"] = absorbed[memname.lower()]
+                print(f" Skipping: {memname}  (it is part of the joined table '{absorbed[memname.lower()]}')")
+                continue
 
             print(f" Processing: {memname}  (Group_Val = {group_val})")
 
@@ -1172,6 +1203,7 @@ def generate_single_reports(input_file, config_file, output_folder,
             append_sheets = inputs["append"].get(memname.lower())
             df = None
             prebuilt = False
+            first_row = None          # Filing_tabs row of the first appended sheet
 
             if append_sheets:
                 if text_of(row.get("table_include")).lower() not in YES_WORDS:
@@ -1188,7 +1220,7 @@ def generate_single_reports(input_file, config_file, output_folder,
                         df = append_tables(memname, found, inputs)
                         if df is not None:
                             first = append_sheets[0].lower()
-                            style_row = row_by_name.get(first, row)
+                            first_row = row_by_name.get(first)
                             repl_rules = rules["repl"] or sheet_rules(inputs, first)["repl"]
                             rules = {"drop": set(), "labels": {}, "repl": repl_rules}   # headers are final
                             prebuilt = True
@@ -1202,7 +1234,24 @@ def generate_single_reports(input_file, config_file, output_folder,
                     continue
                 df = get_sheet(sheet_name)
 
-            titles = [text_of(style_row.get(f"title{i}", "")) for i in range(1, 5)]
+            # ----- header lines and footers -----
+            titles = get_titles(row)
+            footnotes = get_footnotes(row)
+            if prebuilt:
+                # joined table: the memname's own row wins; if it has no titles, use the
+                # first appended sheet's row and put the default last line (e.g.
+                # "Valuable Articles - Scheduled") on its last title line
+                if not any(titles):
+                    titles = get_titles(first_row) if first_row else ["", "", "", ""]
+                    default_title = {k.lower(): v for k, v in APPEND_DEFAULT_TITLES.items()}.get(memname.lower())
+                    if default_title:
+                        filled = [i for i, t in enumerate(titles) if t]
+                        titles[filled[-1] if filled else 3] = default_title
+                if not footnotes and first_row:
+                    footnotes = get_footnotes(first_row)
+                if not text_of(row.get("page_cnt_title", "")) and first_row:
+                    style_row = first_row
+            page_cnt_title = text_of(row.get("page_cnt_title", "")) or text_of(style_row.get("page_cnt_title", ""))
 
             decimals = inputs["decimals"]
             for prefix, d in DECIMAL_EXCEPTIONS.items():
@@ -1216,8 +1265,8 @@ def generate_single_reports(input_file, config_file, output_folder,
                 "rules": rules,
                 "coverage": {} if prebuilt else coverage,
                 "titles": titles,
-                "footnotes": get_footnotes(style_row),
-                "page_cnt_title": text_of(style_row.get("page_cnt_title", "")),
+                "footnotes": footnotes,
+                "page_cnt_title": page_cnt_title,
                 "fonts": fonts,
                 "digits": inputs["digits"],
                 "decimals": decimals,
@@ -1257,6 +1306,18 @@ def generate_single_reports(input_file, config_file, output_folder,
             info[key]["pages"].append(
                 (pdf_name, page, page + len(pages) - 1, f"{file_no} of {total_files}"))
             page += len(pages)
+
+    # sheets that were joined into another memname show the pages of that joined table
+    for key, e in info.items():
+        target = e.get("absorbed_into")
+        if not target:
+            continue
+        if target in info and info[target]["pages"]:
+            e["pages"] = list(info[target]["pages"])
+            if key not in order:
+                order.append(key)
+        else:
+            e["missing"] = True
 
     # ---------- Step 5: mapping Excel ----------
     order += [k for k, e in info.items() if e["missing"] and k not in order]  # missing at bottom
