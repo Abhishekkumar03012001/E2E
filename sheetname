@@ -15,7 +15,8 @@ from pypdf import PdfReader, PdfWriter
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from reportlab.lib.pagesizes import letter
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, PageBreak, Paragraph, Spacer
+from reportlab.platypus import (BaseDocTemplate, Frame, PageTemplate, Table, TableStyle, PageBreak,
+                                Paragraph, Spacer)
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 from reportlab.pdfbase import pdfmetrics
@@ -38,7 +39,13 @@ OUTPUT_SUBFOLDER = "Proffs"
 MAPPING_EXCEL_NAME = "PDF_Mapping.xlsx"
 
 # Maximum number of columns (fixed + coverage) in one table of a page
-MAX_COLS = 8
+MAX_COLS = 9
+
+# Page layout (points). Space between the page edge and the table, between the title lines and
+# the table, and between the table and the footnotes.
+PAGE_MARGIN_LR = 20
+HEADER_GAP = 8
+FOOTER_GAP = 8
 
 # Space (points) between stacked tables when Table_replacement_option = 2
 STACK_GAP = 14
@@ -682,13 +689,13 @@ def make_page_drawer(titles, footnotes, page_cnt_title, fonts):
         for k, (left, center, right) in enumerate(footnotes):
             y = 35 + (n - 1 - k) * foot_gap
             if left:
-                canvas.drawString(40, y, left)
+                canvas.drawString(PAGE_MARGIN_LR, y, left)
             if center:
                 canvas.drawCentredString(width / 2, y, center)
             if right:
-                canvas.drawRightString(width - 40, y, right)
+                canvas.drawRightString(width - PAGE_MARGIN_LR, y, right)
 
-        canvas.drawRightString(width - 40, 20, f"{page_cnt_title} {page_counter['count']}")
+        canvas.drawRightString(width - PAGE_MARGIN_LR, 20, f"{page_cnt_title} {page_counter['count']}")
 
     return draw_page
 
@@ -710,7 +717,7 @@ def make_style(tag, font):
                           fontSize=size, leading=size + 1, alignment=1)
 
 
-def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=None):
+def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=None, n_titles=4):
     """
     cols: [(label, texts, is_fixed, standard width), ...]   fixed columns first.
     Every row has ONE constant height. Every column is as wide as the config column (standard
@@ -726,17 +733,24 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
         layout.append({"Change Type": kind, "Item": item, "Config Value": before,
                        "Shown In PDF": after, "Count": count, "Details": details})
 
-    foot_gap = fonts["F"][1] + 2
-    top_margin = max(110, 30 + (fonts["T"][1] + 3) * 4 + 20)
-    bottom_margin = 55 + foot_gap * max(0, n_footnotes - 1)
+    title_size = fonts["T"][1]
+    foot_size = fonts["F"][1]
+    foot_gap = foot_size + 2
+    # the table starts HEADER_GAP below the last title line and ends FOOTER_GAP above the top footnote
+    top_margin = 30 + max(0, n_titles - 1) * (title_size + 3) + 0.25 * title_size + HEADER_GAP
+    foot_base = 35 if n_footnotes else 20
+    bottom_margin = foot_base + max(0, n_footnotes - 1) * foot_gap + foot_size + FOOTER_GAP
 
-    doc = SimpleDocTemplate(
+    doc = BaseDocTemplate(
         target,
         pagesize=letter,
-        leftMargin=40, rightMargin=40,
+        leftMargin=PAGE_MARGIN_LR, rightMargin=PAGE_MARGIN_LR,
         topMargin=top_margin,
         bottomMargin=bottom_margin
     )
+    frame = Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height, id="body",
+                  leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+    doc.addPageTemplates([PageTemplate(id="all", frames=[frame], onPage=drawer, pagesize=letter)])
 
     body_style = make_style("Body", fonts[BODY_FONT_KEY])
     head_style = make_style("Head", fonts[HEADER_FONT_KEY])
@@ -748,7 +762,7 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
     fixed = [i for i, c in enumerate(cols) if c[2]]
     scrollable = [i for i, c in enumerate(cols) if not c[2]]
     n_rows = len(cols[0][1]) if cols else 0
-    usable_height = doc.height - 15
+    usable_height = doc.height - 4
     PAD = 4
     row_const = body_size + 1 + 4       # one line of text + padding = the constant row height
 
@@ -896,7 +910,7 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
     if not elements:
         elements.append(Spacer(1, 1))
 
-    doc.build(elements, onFirstPage=drawer, onLaterPages=drawer)
+    doc.build(elements)
     return layout
 
 
@@ -908,7 +922,8 @@ def build_one(job):
     buf = io.BytesIO()
     drawer = make_page_drawer(job["titles"], job["footnotes"], job["page_cnt_title"], job["fonts"])
     layout = []
-    build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"], layout)
+    build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"], layout,
+              n_titles=max(1, sum(1 for t in job["titles"] if t)))
     data = buf.getvalue()
     return data, len(PdfReader(io.BytesIO(data)).pages), report, changes + layout
 
@@ -1060,6 +1075,22 @@ def add_unique(lst, value):
         lst.append(value)
 
 
+def group_changes(changes):
+    """All entries of one memname together (order of first appearance); inside a memname the
+    entries of the same change type are together too."""
+    blocks = {}
+    for c in changes or []:
+        blocks.setdefault(str(c["MemName"]).lower(), []).append(c)
+    out = []
+    for entries in blocks.values():
+        kinds = []
+        for c in entries:
+            if c["Change Type"] not in kinds:
+                kinds.append(c["Change Type"])
+        out += sorted(entries, key=lambda c: kinds.index(c["Change Type"]))   # stable sort
+    return out
+
+
 def save_mapping_excel(rows, path, replaced, changes=None):
     df = pd.DataFrame(rows, columns=MAPPING_COLUMNS + ["Missing"])
     missing_flags = df["Missing"].tolist()
@@ -1115,7 +1146,8 @@ def save_mapping_excel(rows, path, replaced, changes=None):
         rs.freeze_panes = "A2"
 
         # third sheet: everything that was changed / altered in the PDF pages compared with the config
-        pd.DataFrame(changes or [], columns=CHANGES_COLUMNS, dtype=object).to_excel(
+        changes = group_changes(changes)
+        pd.DataFrame(changes, columns=CHANGES_COLUMNS, dtype=object).to_excel(
             writer, index=False, sheet_name="Changes_Log")
         cs = writer.sheets["Changes_Log"]
         for cell in cs[1]:
@@ -1123,10 +1155,20 @@ def save_mapping_excel(rows, path, replaced, changes=None):
             cell.fill = header_fill
             cell.alignment = Alignment(horizontal="center", vertical="center")
             cell.border = border
-        for row in cs.iter_rows(min_row=2):
+        block_fill = PatternFill("solid", start_color="EDEDED", end_color="EDEDED")
+        thick_top = Border(left=thin, right=thin, bottom=thin, top=Side(style="medium", color="000000"))
+        block_no, previous = -1, None
+        for excel_row, row in enumerate(cs.iter_rows(min_row=2), start=2):
+            who = str(changes[excel_row - 2]["MemName"]).lower()
+            new_block = who != previous
+            if new_block:
+                block_no += 1
+                previous = who
             for cell in row:
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
-                cell.border = border
+                cell.border = thick_top if new_block else border      # line between memnames
+                if block_no % 2:
+                    cell.fill = block_fill                            # every second memname shaded
                 if isinstance(cell.value, str) and cell.value.startswith("="):
                     cell.data_type = "s"            # text, not a formula
         for idx, col_cells in enumerate(cs.columns, start=1):
