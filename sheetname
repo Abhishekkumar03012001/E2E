@@ -7,6 +7,8 @@ import copy
 import time
 import math
 import numbers
+import zipfile
+import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from pypdf import PdfReader, PdfWriter
@@ -40,6 +42,11 @@ MAX_COLS = 8
 
 # Space (points) between stacked tables when Table_replacement_option = 2
 STACK_GAP = 14
+
+# Column width = width of the column in the config sheet (standard width). The column becomes
+# wider only when its longest text (or its longest header word) needs more room. Rows have one
+# constant height. If the config sheet has no width for a column, this width (points) is used.
+MIN_COL_WIDTH_PT = 40
 
 # FONT_OPTION sizes 1..7 are converted to points with this map. A size above 7
 # is used directly as points.   (pt = 2*n + 6: 1 -> 8 pt, 2 -> 10 pt, 3 -> 12 pt)
@@ -482,9 +489,56 @@ def same_value(cell, old):
         return False
 
 
-def prepare_columns(df, rules, coverage, digits, decimals):
+def classify_numbers(values, texts, skip, digits, is_fixed):
+    """Numbers of one column that are shown differently from the config value."""
+    out = {"noinfo": [], "expo": [], "fmt": []}
+    for j, (v, t) in enumerate(zip(values, texts)):
+        if j in skip:
+            continue
+        n = to_number(v)
+        if n is None:
+            continue
+        if is_fixed and t == "No information" and int(n) < -10:
+            out["noinfo"].append((v, t))
+        elif abs(n) >= 10 ** digits:
+            out["expo"].append((v, t))
+        elif t != str(v):
+            out["fmt"].append((v, t))
+    return out
+
+
+def log_numbers(changes, label, cls, decimals):
+    def examples(pairs, k=3):
+        seen = []
+        for v, t in pairs:
+            e = (str(v), t)
+            if e not in seen:
+                seen.append(e)
+            if len(seen) == k:
+                break
+        return seen
+
+    def add(kind, pairs, details, after=None):
+        ex = examples(pairs)
+        changes.append({"Change Type": kind, "Item": label,
+                        "Config Value": ", ".join(a for a, _ in ex),
+                        "Shown In PDF": after if after is not None else ", ".join(b for _, b in ex),
+                        "Count": len(pairs), "Details": details})
+
+    if cls["noinfo"]:
+        add("Value shown as 'No information'", cls["noinfo"], "Numbers below -10 are not printed",
+            after="No information")
+    if cls["expo"]:
+        add("Number shown in exponential format", cls["expo"], "More digits than the Decimal_Value limit")
+    if cls["fmt"]:
+        add("Number reformatted", cls["fmt"],
+            f"Whole numbers of the config stay whole; decimal numbers are shown with {decimals} decimals")
+
+
+def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
     """
-    Returns ([(label, texts, is_fixed), ...] fixed columns first, replacement report).
+    Returns ([(label, texts, is_fixed, standard width), ...] fixed columns first,
+             replacement report, list of changes made compared with the config).
       - COVERAGE_LIST: listed columns are NOT fixed (shown only when Y); all others are fixed.
         Without a COVERAGE_LIST the old rule is used (columns before 'fire' / 'risk' are fixed).
       - DROP_COLUMN / UPDATE_LABEL use the column position (1 = first column of the sheet).
@@ -492,6 +546,13 @@ def prepare_columns(df, rules, coverage, digits, decimals):
     """
     n = df.shape[1]
     labels0 = [str(c) for c in df.columns]
+    std_widths = list(std_widths or [])
+    std_widths += [None] * (n - len(std_widths))
+    changes = []
+
+    def log(kind, item, before="", after="", count="", details=""):
+        changes.append({"Change Type": kind, "Item": item, "Config Value": before,
+                        "Shown In PDF": after, "Count": count, "Details": details})
 
     if coverage:
         fixed_idx = None
@@ -507,13 +568,17 @@ def prepare_columns(df, rules, coverage, digits, decimals):
     repl = rules["repl"]
 
     for i in range(n):
-        if (i + 1) in rules["drop"]:
+        pos = i + 1
+        if pos in rules["drop"]:
+            log("Column removed (DROP_COLUMN)", f"Column {pos}: {labels0[i]}", labels0[i], "(not shown)")
             continue
 
         name = labels0[i].strip().lower()
         if coverage:
             if name in coverage:
                 if not coverage[name]:
+                    log("Column hidden (COVERAGE_LIST = N)", f"Column {pos}: {labels0[i]}",
+                        labels0[i], "(not shown)")
                     continue                    # coverage column marked N
                 is_fixed = False
             else:
@@ -521,22 +586,35 @@ def prepare_columns(df, rules, coverage, digits, decimals):
         else:
             is_fixed = i in fixed_idx
 
-        label = rules["labels"].get(i + 1, labels0[i])
-        values = [clean_cell(v) for v in df.iloc[:, i].tolist()]
+        label = rules["labels"].get(pos, labels0[i])
+        if label != labels0[i]:
+            log("Column header changed (UPDATE_LABEL)", f"Column {pos}", labels0[i], label)
+
+        raw = df.iloc[:, i].tolist()
+        values = [clean_cell(v) for v in raw]
+        spaces = sum(1 for r, v in zip(raw, values) if isinstance(r, str) and r != v)
+        if spaces:
+            log("Extra spaces removed from text", label, count=spaces)
 
         if is_fixed:
             texts = [transform_display(v, digits, decimals) for v in values]
+            replaced_idx = set()
             if repl:
                 for j, v in enumerate(values):
                     for var, var_name, old, new in repl:
                         if same_value(v, old):
                             texts[j] = new
+                            replaced_idx.add(j)
                             k = (var_name, label, old, new)
                             counts[k] = counts.get(k, 0) + 1
                             break
-            fixed_cols.append((label, texts, True))
+            cls = classify_numbers(values, texts, replaced_idx, digits, True)
+            fixed_cols.append((label, texts, True, std_widths[i]))
         else:
-            other_cols.append((label, [format_value(v, digits, decimals) for v in values], False))
+            texts = [format_value(v, digits, decimals) for v in values]
+            cls = classify_numbers(values, texts, set(), digits, False)
+            other_cols.append((label, texts, False, std_widths[i]))
+        log_numbers(changes, label, cls, decimals)
 
     report = [{"Rule": k[0], "Column": k[1], "Excel Value": k[2], "Shown In PDF": k[3], "Rows": c}
               for k, c in counts.items()]
@@ -545,7 +623,14 @@ def prepare_columns(df, rules, coverage, digits, decimals):
         if (var_name, old) not in used:
             report.append({"Rule": var_name, "Column": "", "Excel Value": old, "Shown In PDF": new, "Rows": 0})
 
-    return fixed_cols + other_cols, report
+    for r in report:
+        if r["Rows"]:
+            log("Value replaced (DATA_REPLACEMENT)", r["Column"], r["Excel Value"], r["Shown In PDF"],
+                r["Rows"], f"Rule {r['Rule']}")
+        else:
+            log("DATA_REPLACEMENT rule matched nothing", r["Rule"], r["Excel Value"], r["Shown In PDF"], 0)
+
+    return fixed_cols + other_cols, report, changes
 
 
 # ===== HEADER / FOOTER =====
@@ -625,12 +710,22 @@ def make_style(tag, font):
                           fontSize=size, leading=size + 1, alignment=1)
 
 
-def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
+def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=None):
     """
-    cols: [(label, texts, is_fixed), ...]   fixed columns first.
+    cols: [(label, texts, is_fixed, standard width), ...]   fixed columns first.
+    Every row has ONE constant height. Every column is as wide as the config column (standard
+    width) or - when its longest text needs more - as wide as that text.
     stack_tables: Table_replacement_option = 2 -> if all split tables fit together
                   on ONE page, they are placed under each other on that page.
+    layout: list that receives the layout changes (for the change log).
     """
+    if layout is None:
+        layout = []
+
+    def log(kind, item, before="", after="", count="", details=""):
+        layout.append({"Change Type": kind, "Item": item, "Config Value": before,
+                       "Shown In PDF": after, "Count": count, "Details": details})
+
     foot_gap = fonts["F"][1] + 2
     top_margin = max(110, 30 + (fonts["T"][1] + 3) * 4 + 20)
     bottom_margin = 55 + foot_gap * max(0, n_footnotes - 1)
@@ -645,6 +740,8 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
 
     body_style = make_style("Body", fonts[BODY_FONT_KEY])
     head_style = make_style("Head", fonts[HEADER_FONT_KEY])
+    body_font, body_size = fonts[BODY_FONT_KEY][:2]
+    head_font, head_size = fonts[HEADER_FONT_KEY][:2]
 
     elements = []
 
@@ -652,6 +749,8 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
     scrollable = [i for i, c in enumerate(cols) if not c[2]]
     n_rows = len(cols[0][1]) if cols else 0
     usable_height = doc.height - 15
+    PAD = 4
+    row_const = body_size + 1 + 4       # one line of text + padding = the constant row height
 
     # caches: each distinct text is parsed and measured only once
     para_cache = {}
@@ -672,45 +771,65 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
             height_cache[key] = h
         return h
 
-    # column chunks + the height of every row, computed once
-    # (a table holds up to MAX_COLS columns: fixed columns + coverage columns)
+    # ----- column widths: standard width of the config, wider only if the text needs it -----
+    col_w = []
+    for label, texts, _, std in cols:
+        longest_body = max((stringWidth(t, body_font, body_size) for t in set(texts)), default=0)
+        longest_word = max((stringWidth(w, head_font, head_size) for w in str(label).split()), default=0)
+        need = max(longest_body, longest_word) + 2 * PAD + 2
+        base = std if std else MIN_COL_WIDTH_PT
+        w = max(base, need)
+        col_w.append(w)
+        if need > base + 0.5:
+            log("Column widened (text longer than config width)", label,
+                f"{base:.0f} pt" + (" (config width)" if std else " (default width)"),
+                f"{w:.0f} pt", details="Width of the longest text in the column")
+
+    # ----- column chunks: as many columns as fit on the page, at most MAX_COLS -----
+    fixed_w = sum(col_w[i] for i in fixed)
     if scrollable:
-        step = max(1, MAX_COLS - len(fixed))
-        index_chunks = [fixed + scrollable[i:i + step] for i in range(0, len(scrollable), step)]
+        index_chunks, cur, cur_w = [], [], fixed_w
+        for i in scrollable:
+            if cur and (len(fixed) + len(cur) + 1 > MAX_COLS or cur_w + col_w[i] > doc.width + 0.01):
+                index_chunks.append(fixed + cur)
+                cur, cur_w = [], fixed_w
+            cur.append(i)
+            cur_w += col_w[i]
+        if cur:
+            index_chunks.append(fixed + cur)
     elif fixed:
         index_chunks = [fixed]
     else:
         index_chunks = []
 
-    def small_table_widths(idxs):
-        """Up to 5 columns: 70 pt each, only a column with long text gets wider."""
-        font_name, font_size = fonts[BODY_FONT_KEY][:2]
-        widths = []
-        for i in idxs:
-            longest = max((stringWidth(t, font_name, font_size) for t in set(cols[i][1])), default=0)
-            widths.append(max(70, longest + 10))
-        excess = sum(widths) - doc.width
-        if excess > 0:
-            extra = [w - 70 for w in widths]
-            widths = [w - excess * e / sum(extra) for w, e in zip(widths, extra)]
-        return widths
-
     chunks = []
+    narrowed = False
     for idxs in index_chunks:
-        if len(idxs) <= 5:
-            widths = small_table_widths(idxs)
-        else:
-            widths = [doc.width / len(idxs)] * len(idxs)
+        widths = [col_w[i] for i in idxs]
+        if sum(widths) > doc.width:         # cannot fit even alone: shrink, text wraps
+            f = doc.width / sum(widths)
+            widths = [w * f for w in widths]
+            narrowed = True
         heads = []
         for i, w in zip(idxs, widths):
             style, pad = fit_header(cols[i][0], w, head_style)
+            if style is not head_style:
+                log("Header font reduced (one-word header too wide)", cols[i][0],
+                    f"{head_size:g} pt", f"{style.fontSize:g} pt")
             heads.append((esc(cols[i][0]), style, pad))
         head_h = max(cell_height(m, st, w, p) for (m, st, p), w in zip(heads, widths))
         row_h = [
-            max(cell_height(esc(cols[i][1][r]), body_style, w) for i, w in zip(idxs, widths))
+            max(row_const, max(cell_height(esc(cols[i][1][r]), body_style, w) for i, w in zip(idxs, widths)))
             for r in range(n_rows)
         ]
         chunks.append({"idxs": idxs, "widths": widths, "heads": heads, "head_h": head_h, "row_h": row_h})
+
+    if narrowed:
+        log("Table narrowed to the page width", "Columns", details="Text is wrapped, rows can be taller")
+    if len(chunks) > 1:
+        log("Table split into column groups", "All columns", count=len(chunks),
+            details="; ".join(f"Table {k + 1}: " + ", ".join(str(cols[i][0]) for i in ch["idxs"])
+                              for k, ch in enumerate(chunks)))
 
     def make_table(ch, a, b):
         data = [[paragraph(m, s) for m, s, _ in ch["heads"]]]
@@ -750,9 +869,12 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
                 elements.append(make_table(ch, 0, n_rows))
             elements.append(PageBreak())
             stacked = True
+            log("Tables placed under each other on one page", "All column groups", count=len(chunks),
+                details="Table_replacement_option = 2")
 
     if not stacked:
         row_start = 0
+        row_pages = 0
         while row_start < n_rows:
             row_end = n_rows
             for ch in chunks:
@@ -765,23 +887,30 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables):
                 elements.append(make_table(ch, row_start, row_end))
                 elements.append(PageBreak())
 
+            row_pages += 1
             row_start = row_end
+        if row_pages > 1:
+            log("Rows split over several pages", "All rows", count=row_pages,
+                details=f"{n_rows} rows, header row repeated on every page")
 
     if not elements:
         elements.append(Spacer(1, 1))
 
     doc.build(elements, onFirstPage=drawer, onLaterPages=drawer)
+    return layout
 
 
 def build_one(job):
-    """Worker: build one memname PDF in memory. Returns (bytes, page_count, replacement report)."""
+    """Worker: build one memname PDF in memory. Returns (bytes, page_count, replacement report, changes)."""
     register_fonts(job["fonts"])
-    cols, report = prepare_columns(job["df"], job["rules"], job["coverage"], job["digits"], job["decimals"])
+    cols, report, changes = prepare_columns(job["df"], job["rules"], job["coverage"], job["digits"],
+                                            job["decimals"], job.get("std_widths"))
     buf = io.BytesIO()
     drawer = make_page_drawer(job["titles"], job["footnotes"], job["page_cnt_title"], job["fonts"])
-    build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"])
+    layout = []
+    build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"], layout)
     data = buf.getvalue()
-    return data, len(PdfReader(io.BytesIO(data)).pages), report
+    return data, len(PdfReader(io.BytesIO(data)).pages), report, changes + layout
 
 
 def fmt_time(seconds):
@@ -912,6 +1041,7 @@ def split_into_parts(items, max_bytes):
 # ===== MAPPING EXCEL (one row per memname) =====
 MAPPING_COLUMNS = ["Group_Val", "SRT_TAB_ID", "MemName", "PDF Name", "Start Page", "End Page", "PDF Part"]
 REPLACED_COLUMNS = ["MemName", "Rule", "Column", "Excel Value", "Shown In PDF", "Rows"]
+CHANGES_COLUMNS = ["MemName", "Change Type", "Item", "Config Value", "Shown In PDF", "Count", "Details"]
 
 MISSING_TEXT = "NOT CREATED - sheet not found in config file"
 
@@ -930,7 +1060,7 @@ def add_unique(lst, value):
         lst.append(value)
 
 
-def save_mapping_excel(rows, path, replaced):
+def save_mapping_excel(rows, path, replaced, changes=None):
     df = pd.DataFrame(rows, columns=MAPPING_COLUMNS + ["Missing"])
     missing_flags = df["Missing"].tolist()
     df = df[MAPPING_COLUMNS]
@@ -983,6 +1113,28 @@ def save_mapping_excel(rows, path, replaced):
             longest = max((len(str(c.value)) for c in col_cells if c.value is not None), default=0)
             rs.column_dimensions[get_column_letter(idx)].width = longest + 4
         rs.freeze_panes = "A2"
+
+        # third sheet: everything that was changed / altered in the PDF pages compared with the config
+        pd.DataFrame(changes or [], columns=CHANGES_COLUMNS, dtype=object).to_excel(
+            writer, index=False, sheet_name="Changes_Log")
+        cs = writer.sheets["Changes_Log"]
+        for cell in cs[1]:
+            cell.font = Font(bold=True)
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+        for row in cs.iter_rows(min_row=2):
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                cell.border = border
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    cell.data_type = "s"            # text, not a formula
+        for idx, col_cells in enumerate(cs.columns, start=1):
+            longest = max((len(str(c.value)) for c in col_cells if c.value is not None), default=0)
+            cs.column_dimensions[get_column_letter(idx)].width = min(longest, 70) + 4
+        cs.freeze_panes = "A2"
+        if changes:
+            cs.auto_filter.ref = cs.dimensions
 
 
 # ===== READING THE CONFIG WORKBOOK =====
@@ -1059,6 +1211,54 @@ class ConfigBook:
             self.xl.close()
 
 
+_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+       "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
+EXCEL_WIDTH_TO_PT = 7 * 0.75        # one Excel column-width unit = 7 pixels = 5.25 points
+
+
+def read_config_widths(path):
+    """
+    Column widths of the config workbook (.xlsx), read straight from the file.
+    -> {sheet name (lower): {"default": points or None, "cols": {1-based column: points}}}
+    """
+    result = {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            wb = ET.fromstring(z.read("xl/workbook.xml"))
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            targets = {r.get("Id"): r.get("Target") for r in rels}
+            for sh in wb.findall("m:sheets/m:sheet", _NS):
+                target = targets.get(sh.get("{%s}id" % _NS["r"]))
+                if not target:
+                    continue
+                target = target.lstrip("/")
+                if not target.startswith("xl/"):
+                    target = "xl/" + target
+                default, cols = None, {}
+                with z.open(target) as f:
+                    for event, el in ET.iterparse(f, events=("start", "end")):
+                        tag = el.tag.rsplit("}", 1)[-1]
+                        if event == "start" and tag == "sheetData":
+                            break                       # <cols> always comes before the data
+                        if event != "end":
+                            continue
+                        if tag == "sheetFormatPr" and el.get("defaultColWidth"):
+                            default = float(el.get("defaultColWidth")) * EXCEL_WIDTH_TO_PT
+                        elif tag == "col" and el.get("width") and el.get("hidden") not in ("1", "true"):
+                            try:
+                                pts = float(el.get("width")) * EXCEL_WIDTH_TO_PT
+                                lo, hi = int(el.get("min")), int(el.get("max"))
+                            except (TypeError, ValueError):
+                                continue
+                            if pts > 0:
+                                for c in range(lo, min(hi, lo + 200) + 1):
+                                    cols[c] = pts
+                result[str(sh.get("name")).strip().lower()] = {"default": default, "cols": cols}
+    except Exception as e:
+        print(f" WARNING: column widths of the config file could not be read ({e}) - default width is used")
+    return result
+
+
 # ===== READING THE INPUT WORKBOOK =====
 def pick_sheet(names_lower, candidates):
     for c in candidates:
@@ -1080,16 +1280,29 @@ def sheet_display_name(sheet_name):
     return " ".join(name.split())
 
 
-def append_tables(memname, sheets, inputs):
+def append_tables(memname, sheets, inputs, width_of=None, log=None):
     """
     APPEND_FACTOR_TAB: puts the listed sheets together into ONE table with final headers.
       rows    : each sheet = one row. Row name = header of its first column (after UPDATE_LABEL),
                 value(s) = first data row of the other columns.
       columns : sheets are joined on their first column; every other column of every sheet
-                becomes a column (header = UPDATE_LABEL of that sheet, else its own header).
+                becomes a column. With APPEND_COLUMN_HEADER the header is built from the sheet name,
+                else it is the UPDATE_LABEL of that sheet or its own header.
     Headers of the first column / of the 'rows' table: UPDATE_LABEL of the memname, else
     APPEND_DEFAULT_LABELS, else the headers of the first sheet.
+    Returns (table, standard widths of its columns in points) - (None, None) if nothing can be joined.
+    log: list that receives the changes (for the change log).
     """
+    if log is None:
+        log = []
+    if width_of is None:
+        def width_of(sheet, col):
+            return None
+
+    def note(kind, item, before="", after="", count="", details=""):
+        log.append({"Change Type": kind, "Item": item, "Config Value": before,
+                    "Shown In PDF": after, "Count": count, "Details": details})
+
     labels = inputs["labels"]
     mem_labels = labels.get(memname.lower(), {})
     default = {k.lower(): v for k, v in APPEND_DEFAULT_LABELS.items()}.get(memname.lower(), ())
@@ -1098,12 +1311,15 @@ def append_tables(memname, sheets, inputs):
     n_cols = first.shape[1]
     if n_cols < 2:
         print(f"    WARNING: sheet '{first_name}' has fewer than 2 columns - nothing to append")
-        return None
+        note("Sheets not joined", first_name, details="First sheet has fewer than 2 columns")
+        return None, None
 
     ok = []
     for name, df in sheets:
         if df.shape[1] != n_cols:
             print(f"    WARNING: sheet '{name}' has {df.shape[1]} columns, '{first_name}' has {n_cols} - NOT appended")
+            note("Sheet not joined (different number of columns)", name,
+                 details=f"{df.shape[1]} columns, first sheet has {n_cols}")
         else:
             ok.append((name, df))
 
@@ -1114,18 +1330,29 @@ def append_tables(memname, sheets, inputs):
     if layout == "rows":
         headers = [mem_labels.get(j + 1) or (default[j] if j < len(default) else "") or str(first.columns[j])
                    for j in range(n_cols)]
+        widths = [width_of(first_name, j) for j in range(n_cols)]
         data = []
         for name, df in ok:
             if len(df) == 0:
                 print(f"    WARNING: sheet '{name}' has no data row - skipped")
+                note("Sheet not joined (no data row)", name)
                 continue
             if len(df) > 1:
                 print(f"    WARNING: sheet '{name}' has {len(df)} data rows - only the first one is used")
+                note("Only the first data row of the sheet is used", name, count=len(df))
             row_name = labels.get(name.lower(), {}).get(1) or str(df.columns[0])
             data.append([row_name] + df.iloc[0].tolist()[1:])
+            note("Sheet shown as one row of the joined table", name,
+                 f"Sheet '{name}' (header '{df.columns[0]}')", row_name,
+                 details="Row name = first column header of the sheet (or its UPDATE_LABEL)")
         if not data:
-            return None
-        return pd.DataFrame(data, columns=headers, dtype=object)
+            return None, None
+        note("Sheets joined (APPEND_FACTOR_TAB)", memname, ", ".join(n for n, _ in ok), "One table",
+             len(data), "Layout: one row per sheet")
+        for j in range(n_cols):
+            if headers[j] != str(first.columns[j]):
+                note("Column header changed (joined table)", f"Column {j + 1}", str(first.columns[j]), headers[j])
+        return pd.DataFrame(data, columns=headers, dtype=object), widths
 
     # layout == "columns"
     def key_of(v):
@@ -1153,6 +1380,7 @@ def append_tables(memname, sheets, inputs):
     template = {k.lower(): v for k, v in APPEND_COLUMN_HEADER.items()}.get(memname.lower())
 
     headers, columns = [head1], [shown]
+    widths = [width_of(first_name, 0)]
     for (name, df), lookup in zip(ok, lookups):
         sheet_labels = labels.get(name.lower(), {})
         for j in range(1, n_cols):
@@ -1161,11 +1389,20 @@ def append_tables(memname, sheets, inputs):
                 head = template.format(name=sheet_display_name(name))
                 if n_cols > 2:
                     head += " " + str(df.columns[j])
-                headers.append(head)
+                note("Column header built from the sheet name", name, str(df.columns[j]), head,
+                     details=f"Sheet '{name}' becomes one column of the joined table")
             else:
-                headers.append(sheet_labels.get(j + 1) or str(df.columns[j]))
+                head = sheet_labels.get(j + 1) or str(df.columns[j])
+                if head != str(df.columns[j]):
+                    note("Column header changed (UPDATE_LABEL)", name, str(df.columns[j]), head)
+            headers.append(head)
             columns.append([values[lookup[k]] if k in lookup else "" for k in keys])
-    return pd.DataFrame(list(zip(*columns)), columns=headers, dtype=object)
+            widths.append(width_of(name, j))
+    if head1 != str(first.columns[0]):
+        note("Column header changed (joined table)", "Column 1", str(first.columns[0]), head1)
+    note("Sheets joined (APPEND_FACTOR_TAB)", memname, ", ".join(n for n, _ in ok), "One table",
+         len(ok), "Layout: sheets side by side, joined on the first column")
+    return pd.DataFrame(list(zip(*columns)), columns=headers, dtype=object), widths
 
 
 # ===== MAIN FUNCTION =====
@@ -1229,6 +1466,41 @@ def generate_single_reports(input_file, config_file, output_folder,
     groups = {}     # group_val -> [(memname, job_key)], order of first appearance kept
     jobs = {}       # job_key -> data needed to build that PDF
     info = {}       # memname (lower) -> details for the mapping sheet
+    job_key_of = {} # memname (lower) -> job key
+
+    # change log: everything that is altered in the PDF pages compared with the config
+    ALL = "(All PDFs)"
+    notes = {}      # memname (lower) -> [change entries]
+
+    def note(memname, kind, item="", before="", after="", count="", details=""):
+        notes.setdefault(memname.lower(), []).append({
+            "MemName": memname, "Change Type": kind, "Item": item, "Config Value": before,
+            "Shown In PDF": after, "Count": count, "Details": details})
+
+    roles = {"T": "Title lines", "F": "Footnotes", "B": "Font group B"}
+    for k in ("T", "F", "B"):
+        role = roles[k]
+        if k == BODY_FONT_KEY:
+            role += " + table text"
+        if k == HEADER_FONT_KEY:
+            role += " + table column headers"
+        fo = inputs["fonts"]
+        asked = " / ".join(x for x in (fo.get(f"{k}_FACE", ""), fo.get(f"{k}_WEIGHT", ""), fo.get(f"{k}_STYLE", ""),
+                                       f"size {fo[f'{k}_SIZE']}" if fo.get(f"{k}_SIZE", "") != "" else "") if x)
+        name, pts, path = fonts[k]
+        details = f"Font file: {path}" if path else "Built-in PDF font"
+        face = fo.get(f"{k}_FACE", "")
+        if face and not path and face.lower() not in BUILTIN_FACES:
+            details = f"Font '{face}' not found on this computer - built-in font used"
+        note(ALL, "Font (FONT_OPTION)", f"{k}: {role}", asked or "(default)", f"{name}, {pts:g} pt", details=details)
+    note(ALL, "Number format (Decimal_Value)", "All numbers",
+         f"{inputs['digits']}.{inputs['decimals']} (digits.decimals)", "",
+         details="Whole numbers of the config stay whole, decimal numbers get the decimals, "
+                 "more digits than allowed -> exponential, values below -10 -> 'No information'")
+    note(ALL, "Table layout", "All tables", "", f"Max {MAX_COLS} columns per table",
+         details="Constant row height; column width = config column width, wider when the longest text needs it")
+
+    cfg_widths = read_config_widths(config_file)
 
     # ---------- Step 1: read everything (config workbook is opened only ONCE) ----------
     with ConfigBook(config_file) as config:
@@ -1255,6 +1527,14 @@ def generate_single_reports(input_file, config_file, output_folder,
                 sheet_cache[sheet_name] = config.parse(sheet_name, dtype=object)   # keeps integer / float as in Excel
             return sheet_cache[sheet_name]
 
+        def width_of(sheet, col):
+            """Width (points) of column col (0-based) of a config sheet, None if not set."""
+            real = find_sheet(sheet)
+            d = cfg_widths.get(str(real).strip().lower()) if real is not None else None
+            if not d:
+                return None
+            return d["cols"].get(col + 1, d["default"])
+
         # Sheets that are part of an APPEND_FACTOR_TAB table (e.g. all sheets of SCP_CE) must NOT
         # get a page of their own - they only appear inside the joined table of their memname.
         absorbed = {}       # source name (normalised) -> memname (lower) of the joined table
@@ -1274,6 +1554,7 @@ def generate_single_reports(input_file, config_file, output_folder,
 
             if not included(row):
                 print(f" Skipping: {memname}  (Table_Include is not Yes)")
+                note(memname, "Not printed (Table_Include is not Yes)", memname)
                 continue
 
             group_val = normalize_group(row.get("group_val", ""))
@@ -1289,6 +1570,9 @@ def generate_single_reports(input_file, config_file, output_folder,
             if nn(memname) in absorbed:
                 entry["absorbed_into"] = absorbed[nn(memname)]
                 print(f" Skipping: {memname}  (it is part of the joined table '{absorbed[nn(memname)]}')")
+                target_name = str(row_by_name[absorbed[nn(memname)]].get("memname", "")).strip()
+                note(memname, "Printed only inside the joined table", memname,
+                     details=f"Part of '{target_name}' (APPEND_FACTOR_TAB) - no page of its own")
                 continue
 
             print(f" Processing: {memname}  (Group_Val = {group_val})")
@@ -1298,6 +1582,7 @@ def generate_single_reports(input_file, config_file, output_folder,
             rules = sheet_rules(inputs, memname.lower())
             append_sheets = inputs["append"].get(memname.lower())
             df = None
+            std_w = None
             prebuilt = False
             first_row = None          # Filing_tabs row of the first appended sheet
 
@@ -1307,10 +1592,15 @@ def generate_single_reports(input_file, config_file, output_folder,
                     real = find_sheet(s)
                     if real is None:
                         print(f"    WARNING: sheet '{s}' not found in config file - not appended")
+                        note(memname, "Sheet not joined (not found in config file)", s)
                     else:
                         found.append((s, get_sheet(real)))
                 if found:
-                    df = append_tables(memname, found, inputs)
+                    join_log = []
+                    df, std_w = append_tables(memname, found, inputs, width_of, join_log)
+                    for entry_log in join_log:
+                        note(memname, entry_log["Change Type"], entry_log["Item"], entry_log["Config Value"],
+                             entry_log["Shown In PDF"], entry_log["Count"], entry_log["Details"])
                     if df is not None:
                         first = append_sheets[0].lower()
                         first_row = row_by_norm.get(nn(first))
@@ -1324,8 +1614,11 @@ def generate_single_reports(input_file, config_file, output_folder,
                 if sheet_name is None:
                     print(f"    WARNING: no sheet named '{memname}' in config file - SKIPPED")
                     entry["missing"] = True
+                    note(memname, "Not created (sheet not found in config file)", memname)
                     continue
                 df = get_sheet(sheet_name)
+                d = cfg_widths.get(str(sheet_name).strip().lower(), {})
+                std_w = [d.get("cols", {}).get(i + 1, d.get("default")) for i in range(df.shape[1])]
 
             # ----- header lines and footers -----
             titles = get_titles(row)
@@ -1336,12 +1629,19 @@ def generate_single_reports(input_file, config_file, output_folder,
                 # "Valuable Articles - Scheduled") on its last title line
                 if not any(titles):
                     titles = get_titles(first_row) if first_row else ["", "", "", ""]
+                    original_titles = " | ".join(t for t in titles if t)
                     default_title = {k.lower(): v for k, v in APPEND_DEFAULT_TITLES.items()}.get(memname.lower())
                     if default_title:
                         filled = [i for i, t in enumerate(titles) if t]
                         titles[filled[-1] if filled else 3] = default_title
+                    note(memname, "Header (title) lines of the joined table", "Title lines",
+                         original_titles, " | ".join(t for t in titles if t),
+                         details="Titles of the first joined sheet; last line replaced by the default title")
                 if not footnotes and first_row:
                     footnotes = get_footnotes(first_row)
+                    if footnotes:
+                        note(memname, "Footnotes taken from the first joined sheet", "Footnotes",
+                             count=len(footnotes))
                 if not text_of(row.get("page_cnt_title", "")) and first_row:
                     style_row = first_row
             page_cnt_title = text_of(row.get("page_cnt_title", "")) or text_of(style_row.get("page_cnt_title", ""))
@@ -1350,6 +1650,9 @@ def generate_single_reports(input_file, config_file, output_folder,
             for prefix, d in DECIMAL_EXCEPTIONS.items():
                 if memname.lower().startswith(prefix.lower()):
                     decimals = d
+            if decimals != inputs["decimals"]:
+                note(memname, "Number of decimals changed (DECIMAL_EXCEPTIONS)", "All decimal numbers",
+                     f"{inputs['decimals']} decimals", f"{decimals} decimals")
 
             key = safe_filename(memname).lower()
             jobs[key] = {
@@ -1364,7 +1667,9 @@ def generate_single_reports(input_file, config_file, output_folder,
                 "digits": inputs["digits"],
                 "decimals": decimals,
                 "stack": text_of(row.get("table_replacement_option", "")) == "2",
+                "std_widths": std_w,
             }
+            job_key_of[memname.lower()] = key
             groups.setdefault(group_val, []).append((memname, key))
 
     # ---------- Step 2: build the PDFs (in parallel) ----------
@@ -1399,6 +1704,11 @@ def generate_single_reports(input_file, config_file, output_folder,
             info[key]["pages"].append(
                 (pdf_name, page, page + len(pages) - 1, f"{file_no} of {total_files}"))
             page += len(pages)
+
+    for key, e in info.items():
+        if len(e["pages"]) > 1 and not e.get("absorbed_into"):
+            note(e["name"], "Split over several PDF files (size limit)", e["name"],
+                 count=len(e["pages"]), details=f"Parts: {', '.join(p[3] for p in e['pages'])}")
 
     # sheets that were joined into another memname show the pages of that joined table
     for key, e in info.items():
@@ -1439,13 +1749,26 @@ def generate_single_reports(input_file, config_file, output_folder,
         })
 
     replaced = []
-    for key, (_, _, report) in built.items():
+    for key, (_, _, report, _) in built.items():
         for r in report:
             replaced.append({"MemName": jobs[key]["name"], **r})
 
+    # change log: global settings first, then every memname in the order of the mapping sheet
+    all_changes = list(notes.get(ALL.lower(), []))
+    done = {ALL.lower()}
+    for k in order + [k for k in notes if k not in order] + list(job_key_of):
+        if k in done:
+            continue
+        done.add(k)
+        all_changes += notes.get(k, [])
+        jk = job_key_of.get(k)
+        if jk and jk in built:
+            for c in built[jk][3]:
+                all_changes.append({"MemName": jobs[jk]["name"], **c})
+
     mapping_path = os.path.join(final_folder, MAPPING_EXCEL_NAME)
-    save_mapping_excel(mapping_rows, mapping_path, replaced)
-    print(f"\n Mapping sheet saved: {mapping_path}")
+    save_mapping_excel(mapping_rows, mapping_path, replaced, all_changes)
+    print(f"\n Mapping sheet saved: {mapping_path}  (sheet 'Changes_Log': {len(all_changes)} change(s))")
 
     print(" DONE")
     return all_pdfs
