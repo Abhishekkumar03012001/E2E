@@ -77,6 +77,22 @@ DEFAULT_DECIMALS = 4
 # memnames that always use their own number of decimals (memname STARTS WITH the key)
 DECIMAL_EXCEPTIONS = {"R_Z_Tier": 5}
 
+# Group_Val (or Tabrep_string) -> "all nines" values. In a FIXED column, when the largest value
+# of the column is one of these, it is shown as ">" + the second largest value.
+GREATER_THAN_VALUES = {
+    "1": (99, 999, 9999, 99999, 999999, 9999999, 99999999, 999999999, 999999999999),
+    "2": (999, 9999, 99999, 999999, 9999999, 99999999, 999999999, 999999999999),
+    "3": (999999999,),
+    "4": (999999, 9999999, 99999999, 999999999999),
+    "5": (9.99, 9.999, 999, 999999, 9999999, 99999999, 999999999999),
+    "6": (999999, 99999999999),
+}
+
+# memnames starting with this: the first fixed column shows only the integer part (1.9902 -> 1),
+# the second column keeps up to AOIREL_SECOND_DECIMALS decimals.
+AOIREL_PREFIX = "R_C_AOIRel"
+AOIREL_SECOND_DECIMALS = 6
+
 # APPEND_FACTOR_TAB: how the listed sheets are put together
 #   "rows"    = every sheet gives ONE row (row name = its first column header, value = its rate)
 #   "columns" = sheets are joined side by side on their first column, each rate column is a column
@@ -184,6 +200,40 @@ def transform_display(val, digits, decimals):
     if int(n) < -10:
         return "No information"
     return format_number(n, digits, decimals)
+
+
+def integer_part(val, digits, decimals):
+    """1.9902 -> '1' (no rounding up). Text stays text."""
+    n = to_number(val)
+    if n is None:
+        return str(val)
+    if int(n) < -10:
+        return "No information"
+    return format_number(int(round(n, 9)), digits, decimals)
+
+
+def up_to_decimals(val, digits, decimals, max_decimals):
+    """Keeps at least 'decimals' and at most 'max_decimals' decimals. Whole numbers stay whole."""
+    n = to_number(val)
+    if n is None or isinstance(n, int) or abs(n) >= 10 ** digits:
+        return format_value(val, digits, decimals)
+    head, _, tail = f"{n:.{max_decimals}f}".partition(".")
+    tail = tail.rstrip("0").ljust(min(decimals, max_decimals), "0")
+    return f"{head}.{tail}" if tail else head
+
+
+def find_largest_nines(values, rule_values):
+    """(largest, second largest) if the largest number of the column is in rule_values, else None."""
+    nums = [n for n in map(to_number, values) if n is not None]
+    if not nums:
+        return None
+    top = max(nums)
+    if round(float(top), 9) not in rule_values:
+        return None
+    second = max((n for n in nums if n < top), default=None)
+    if second is None or int(second) < -10:
+        return None
+    return top, second
 
 
 def normalize_group(val):
@@ -542,7 +592,7 @@ def log_numbers(changes, label, cls, decimals):
             f"Whole numbers of the config stay whole; decimal numbers are shown with {decimals} decimals")
 
 
-def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
+def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None, rule_group="", memname=""):
     """
     Returns ([(label, texts, is_fixed, standard width), ...] fixed columns first,
              replacement report, list of changes made compared with the config).
@@ -550,6 +600,8 @@ def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
         Without a COVERAGE_LIST the old rule is used (columns before 'fire' / 'risk' are fixed).
       - DROP_COLUMN / UPDATE_LABEL use the column position (1 = first column of the sheet).
       - DATA_REPLACEMENT is applied to fixed columns only.
+      - GREATER_THAN_VALUES (by Group_Val) is applied to fixed columns only, after DATA_REPLACEMENT.
+      - AOIREL_PREFIX memnames: integer in the first fixed column, more decimals in the second column.
     """
     n = df.shape[1]
     labels0 = [str(c) for c in df.columns]
@@ -570,10 +622,8 @@ def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
                 fixed_idx = set(range(i))
                 break
 
-    fixed_cols, other_cols = [], []
-    counts = {}
-    repl = rules["repl"]
-
+    # ----- which columns are shown, and which of them are fixed -----
+    kept = []           # (column index, is_fixed)
     for i in range(n):
         pos = i + 1
         if pos in rules["drop"]:
@@ -592,7 +642,22 @@ def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
                 is_fixed = True
         else:
             is_fixed = i in fixed_idx
+        kept.append((i, is_fixed))
 
+    # position on the page: fixed columns first
+    order = [i for i, f in kept if f] + [i for i, f in kept if not f]
+    is_aoirel = memname.lower().startswith(AOIREL_PREFIX.lower())
+    aoi_first = order[0] if is_aoirel and order and any(f for _, f in kept) else None
+    aoi_second = order[1] if is_aoirel and len(order) > 1 else None
+    nines = {round(float(x), 9) for x in GREATER_THAN_VALUES.get(rule_group, ())}
+
+    fixed_cols, other_cols = [], []
+    counts = {}
+    greater = []        # report rows of the ">" rule
+    repl = rules["repl"]
+
+    for i, is_fixed in kept:
+        pos = i + 1
         label = rules["labels"].get(pos, labels0[i])
         if label != labels0[i]:
             log("Column header changed (UPDATE_LABEL)", f"Column {pos}", labels0[i], label)
@@ -603,8 +668,26 @@ def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
         if spaces:
             log("Extra spaces removed from text", label, count=spaces)
 
+        if i == aoi_first:
+            def show(v):
+                return integer_part(v, digits, decimals)
+        elif i == aoi_second:
+            def show(v, fixed=is_fixed):
+                n_ = to_number(v)
+                if fixed and n_ is not None and int(n_) < -10:
+                    return "No information"
+                return up_to_decimals(v, digits, decimals, AOIREL_SECOND_DECIMALS)
+        elif is_fixed:
+            def show(v):
+                return transform_display(v, digits, decimals)
+        else:
+            def show(v):
+                return format_value(v, digits, decimals)
+
+        texts = [show(v) for v in values]
+        done_idx = set()        # cells that have their own log entry
+
         if is_fixed:
-            texts = [transform_display(v, digits, decimals) for v in values]
             replaced_idx = set()
             if repl:
                 for j, v in enumerate(values):
@@ -615,12 +698,37 @@ def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
                             k = (var_name, label, old, new)
                             counts[k] = counts.get(k, 0) + 1
                             break
-            cls = classify_numbers(values, texts, replaced_idx, digits, True)
-            fixed_cols.append((label, texts, True, std_widths[i]))
-        else:
-            texts = [format_value(v, digits, decimals) for v in values]
-            cls = classify_numbers(values, texts, set(), digits, False)
-            other_cols.append((label, texts, False, std_widths[i]))
+            done_idx |= replaced_idx
+
+            found = find_largest_nines(values, nines) if nines else None
+            if found:
+                top, second = found
+                new_text = ">" + show(second)
+                hits = [j for j, v in enumerate(values)
+                        if j not in replaced_idx and to_number(v) == top]
+                for j in hits:
+                    texts[j] = new_text
+                if hits:
+                    done_idx.update(hits)
+                    greater.append({"Rule": f"Group_Val {rule_group}: largest value", "Column": label,
+                                    "Excel Value": str(values[hits[0]]), "Shown In PDF": new_text,
+                                    "Rows": len(hits)})
+
+        if i == aoi_first:
+            cut = [(str(v), texts[j]) for j, v in enumerate(values)
+                   if j not in done_idx and to_number(v) is not None
+                   and texts[j] != "No information" and to_number(v) != int(round(to_number(v), 9))]
+            if cut:
+                log("Only the integer part shown (AOIRel first column)", label,
+                    ", ".join(a for a, _ in cut[:3]), ", ".join(b for _, b in cut[:3]), len(cut))
+            done_idx |= {j for j, v in enumerate(values) if to_number(v) is not None
+                         and texts[j] != "No information"}
+        elif i == aoi_second:
+            log("Decimals of AOIRel second column", label, f"{decimals} decimals",
+                f"up to {AOIREL_SECOND_DECIMALS} decimals")
+
+        cls = classify_numbers(values, texts, done_idx, digits, is_fixed)
+        (fixed_cols if is_fixed else other_cols).append((label, texts, is_fixed, std_widths[i]))
         log_numbers(changes, label, cls, decimals)
 
     report = [{"Rule": k[0], "Column": k[1], "Excel Value": k[2], "Shown In PDF": k[3], "Rows": c}
@@ -637,7 +745,11 @@ def prepare_columns(df, rules, coverage, digits, decimals, std_widths=None):
         else:
             log("DATA_REPLACEMENT rule matched nothing", r["Rule"], r["Excel Value"], r["Shown In PDF"], 0)
 
-    return fixed_cols + other_cols, report, changes
+    for r in greater:
+        log("Largest value shown as '>' + second largest", r["Column"], r["Excel Value"],
+            r["Shown In PDF"], r["Rows"], r["Rule"])
+
+    return fixed_cols + other_cols, report + greater, changes
 
 
 # ===== HEADER / FOOTER =====
@@ -711,10 +823,44 @@ TABLE_STYLE = TableStyle([
 ])
 
 
-def make_style(tag, font):
+def make_style(tag, font, alignment=1):
+    """alignment: 0 = left, 1 = centre, 2 = right."""
     name, size = font[:2]
     return ParagraphStyle(name=f"{tag}-{name}-{size}", parent=styles["Normal"], fontName=name,
-                          fontSize=size, leading=size + 1, alignment=1)
+                          fontSize=size, leading=size + 1, alignment=alignment)
+
+
+def balance_chunks(index_chunks, fixed, col_w, max_width):
+    """
+    Only when the LAST column group has exactly 1 non-fixed column: spread the non-fixed columns
+    evenly over the same number of groups (5,5,1 -> 4,4,3).
+    """
+    k = len(index_chunks)
+    n_fixed = len(fixed)
+    if k < 2 or len(index_chunks[-1]) - n_fixed != 1:
+        return index_chunks
+
+    def fits(idxs):
+        return len(idxs) <= MAX_COLS and sum(col_w[i] for i in idxs) <= max_width + 0.01
+
+    items = [i for ch in index_chunks for i in ch[n_fixed:]]
+    q, r = divmod(len(items), k)
+    if q >= 2:
+        new, start = [], 0
+        for g in range(k):
+            size = q + (1 if g < r else 0)
+            new.append(fixed + items[start:start + size])
+            start += size
+        if all(fits(ch) for ch in new):
+            return new
+
+    # even split does not fit (wide columns): move one column to the last group
+    prev, last = index_chunks[-2], index_chunks[-1]
+    if len(prev) - n_fixed >= 3:
+        new_last = fixed + [prev[-1]] + last[n_fixed:]
+        if fits(new_last):
+            return index_chunks[:-2] + [prev[:-1], new_last]
+    return index_chunks
 
 
 def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=None, n_titles=4):
@@ -752,10 +898,12 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
                   leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
     doc.addPageTemplates([PageTemplate(id="all", frames=[frame], onPage=drawer, pagesize=letter)])
 
-    body_style = make_style("Body", fonts[BODY_FONT_KEY])
-    head_style = make_style("Head", fonts[HEADER_FONT_KEY])
+    left_style = make_style("BodyL", fonts[BODY_FONT_KEY], 0)     # fixed columns
+    right_style = make_style("BodyR", fonts[BODY_FONT_KEY], 2)    # non fixed columns
+    head_style = make_style("Head", fonts[HEADER_FONT_KEY])       # headers stay centred
     body_font, body_size = fonts[BODY_FONT_KEY][:2]
     head_font, head_size = fonts[HEADER_FONT_KEY][:2]
+    body_styles = [left_style if c[2] else right_style for c in cols]
 
     elements = []
 
@@ -811,6 +959,13 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
             cur_w += col_w[i]
         if cur:
             index_chunks.append(fixed + cur)
+        balanced = balance_chunks(index_chunks, fixed, col_w, doc.width)
+        if balanced != index_chunks:
+            log("Columns balanced between column groups", "Non fixed columns",
+                ", ".join(str(len(c) - len(fixed)) for c in index_chunks),
+                ", ".join(str(len(c) - len(fixed)) for c in balanced),
+                details="The last group had only 1 non fixed column")
+            index_chunks = balanced
     elif fixed:
         index_chunks = [fixed]
     else:
@@ -833,7 +988,8 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
             heads.append((esc(cols[i][0]), style, pad))
         head_h = max(cell_height(m, st, w, p) for (m, st, p), w in zip(heads, widths))
         row_h = [
-            max(row_const, max(cell_height(esc(cols[i][1][r]), body_style, w) for i, w in zip(idxs, widths)))
+            max(row_const, max(cell_height(esc(cols[i][1][r]), body_styles[i], w)
+                               for i, w in zip(idxs, widths)))
             for r in range(n_rows)
         ]
         chunks.append({"idxs": idxs, "widths": widths, "heads": heads, "head_h": head_h, "row_h": row_h})
@@ -848,7 +1004,7 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
     def make_table(ch, a, b):
         data = [[paragraph(m, s) for m, s, _ in ch["heads"]]]
         for r in range(a, b):
-            data.append([paragraph(esc(cols[i][1][r]), body_style) for i in ch["idxs"]])
+            data.append([paragraph(esc(cols[i][1][r]), body_styles[i]) for i in ch["idxs"]])
 
         table = Table(data,
                       colWidths=ch["widths"],
@@ -918,7 +1074,8 @@ def build_one(job):
     """Worker: build one memname PDF in memory. Returns (bytes, page_count, replacement report, changes)."""
     register_fonts(job["fonts"])
     cols, report, changes = prepare_columns(job["df"], job["rules"], job["coverage"], job["digits"],
-                                            job["decimals"], job.get("std_widths"))
+                                            job["decimals"], job.get("std_widths"),
+                                            job.get("rule_group", ""), job["name"])
     buf = io.BytesIO()
     drawer = make_page_drawer(job["titles"], job["footnotes"], job["page_cnt_title"], job["fonts"])
     layout = []
@@ -1132,7 +1289,7 @@ def save_mapping_excel(rows, path, replaced, changes=None):
 
         ws.freeze_panes = "A2"
 
-        # second sheet: DATA_REPLACEMENT rules and how often they were used
+        # second sheet: DATA_REPLACEMENT and ">" rules and how often they were used
         pd.DataFrame(replaced, columns=REPLACED_COLUMNS).to_excel(
             writer, index=False, sheet_name="Replaced_Values")
         rs = writer.sheets["Replaced_Values"]
@@ -1140,6 +1297,10 @@ def save_mapping_excel(rows, path, replaced, changes=None):
             cell.font = Font(bold=True)
             cell.fill = header_fill
             cell.border = border
+        for row in rs.iter_rows(min_row=2):
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    cell.data_type = "s"
         for idx, col_cells in enumerate(rs.columns, start=1):
             longest = max((len(str(c.value)) for c in col_cells if c.value is not None), default=0)
             rs.column_dimensions[get_column_letter(idx)].width = longest + 4
@@ -1541,6 +1702,8 @@ def generate_single_reports(input_file, config_file, output_folder,
                  "more digits than allowed -> exponential, values below -10 -> 'No information'")
     note(ALL, "Table layout", "All tables", "", f"Max {MAX_COLS} columns per table",
          details="Constant row height; column width = config column width, wider when the longest text needs it")
+    note(ALL, "Text alignment", "Table values", "", "Fixed columns left, non fixed columns right",
+         details="Column headers stay centred")
 
     cfg_widths = read_config_widths(config_file)
 
@@ -1599,7 +1762,8 @@ def generate_single_reports(input_file, config_file, output_folder,
                 note(memname, "Not printed (Table_Include is not Yes)", memname)
                 continue
 
-            group_val = normalize_group(row.get("group_val", ""))
+            rule_group = normalize_group(row.get("group_val", ""))   # selects the ">" values
+            group_val = rule_group
             if group_val == "":
                 group_val = memname  # no group value -> its own group
 
@@ -1710,6 +1874,7 @@ def generate_single_reports(input_file, config_file, output_folder,
                 "decimals": decimals,
                 "stack": text_of(row.get("table_replacement_option", "")) == "2",
                 "std_widths": std_w,
+                "rule_group": rule_group,
             }
             job_key_of[memname.lower()] = key
             groups.setdefault(group_val, []).append((memname, key))
