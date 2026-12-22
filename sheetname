@@ -62,8 +62,18 @@ FONT_SIZE_MAP = {1: 8, 2: 10, 3: 12, 4: 14, 5: 16, 6: 18, 7: 20}
 # Which FONT_OPTION group is used for the table text:
 #   T = title lines, F = footnotes, B = the third group of FONT_OPTION rows
 # (the footnotes always use F, the titles always use T)
-BODY_FONT_KEY = "F"       # numbers / text inside the table
+BODY_FONT_KEY = "V"       # numbers / text inside the table (V = table cell values)
 HEADER_FONT_KEY = "B"     # column headers of the table
+
+# FIXED FONTS (the font face does not depend on FONT_OPTION any more):
+#   T = page header lines, F = footnotes, B = column headers -> Arial
+#   V = cell values of the table                             -> Times New Roman
+# FONT_OPTION rows still give weight / style / size: T_*, F_* and B_WEIGHT / B_STYLE are used as before,
+# V_* is taken from the F_* rows (the table text used the footnote font before).
+FIXED_FACES = {"T": "Arial", "F": "Arial", "B": "Arial", "V": "Times New Roman"}
+
+# Column headers are this many points bigger than the cell values (a little bigger).
+HEADER_EXTRA_PT = 1
 
 # Fonts: True = use the real font files of this computer (Arial, Times New Roman,
 # Calibri, Verdana ...). False = only the built-in PDF fonts (Helvetica, Times, Courier).
@@ -419,11 +429,24 @@ def resolve_font(face, weight, style, size, default):
 
 
 def resolve_fonts(font_options):
-    """font_options: {'T_FACE': 'Arial', ...}  ->  {'T': (name, size, file), 'F': ..., 'B': ...}"""
-    defaults = {"T": ("Helvetica-Bold", 10), "F": ("Helvetica", 8), "B": ("Helvetica-Bold", 8)}
-    return {k: resolve_font(font_options.get(f"{k}_FACE", ""), font_options.get(f"{k}_WEIGHT", ""),
-                            font_options.get(f"{k}_STYLE", ""), font_options.get(f"{k}_SIZE", ""), d)
-            for k, d in defaults.items()}
+    """
+    font_options: {'T_SIZE': '2', ...}  ->  {'T': (name, size, file), 'F': ..., 'B': ..., 'V': ...}
+    The face of every group is fixed (FIXED_FACES). Column headers (B) are HEADER_EXTRA_PT bigger
+    than the cell values (V).
+    """
+    defaults = {"T": ("Helvetica-Bold", 10), "F": ("Helvetica", 8),
+                "B": ("Helvetica-Bold", 8), "V": ("Helvetica", 8)}
+    source = {"T": "T", "F": "F", "B": "B", "V": "F"}          # which FONT_OPTION rows are used
+    default_weight = {"T": "bold", "B": "bold"}
+    out = {}
+    for k, d in defaults.items():
+        s_ = source[k]
+        weight = font_options.get(f"{s_}_WEIGHT", "") or default_weight.get(k, "")
+        out[k] = resolve_font(FIXED_FACES[k], weight, font_options.get(f"{s_}_STYLE", ""),
+                              font_options.get(f"{s_}_SIZE", ""), d)
+    name, _, path = out["B"]
+    out["B"] = (name, out["V"][1] + HEADER_EXTRA_PT, path)
+    return out
 
 
 def register_fonts(fonts):
@@ -1248,26 +1271,53 @@ def group_changes(changes):
     return out
 
 
+# Easy-to-read column names of the report sheets (internal names stay the same)
+REPLACED_DISPLAY = {"MemName": "MemName", "Rule": "Rule that was applied", "Column": "Column",
+                    "Excel Value": "Value in config", "Shown In PDF": "Value shown in PDF",
+                    "Rows": "Rows changed"}
+CHANGES_DISPLAY = {"MemName": "MemName", "Change Type": "What changed", "Item": "Where (column / item)",
+                   "Config Value": "Value in config", "Shown In PDF": "Value shown in PDF",
+                   "Count": "How many", "Details": "Explanation"}
+
+
 def save_mapping_excel(rows, path, replaced, changes=None):
     df = pd.DataFrame(rows, columns=MAPPING_COLUMNS + ["Missing"])
     missing_flags = df["Missing"].tolist()
-    df = df[MAPPING_COLUMNS]
+    df = df[MAPPING_COLUMNS].copy()
+    df["Status"] = ["NOT CREATED" if m else "Created" for m in missing_flags]
+
+    thin = Side(style="thin", color="999999")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_fill = PatternFill("solid", start_color="1F4E78", end_color="1F4E78")
+    header_font = Font(bold=True, color="FFFFFF")
+    red_fill = PatternFill("solid", start_color="F8CBAD", end_color="F8CBAD")
+    grey_fill = PatternFill("solid", start_color="F2F2F2", end_color="F2F2F2")
+
+    def style_header(sheet, names=None):
+        for cell in sheet[1]:
+            if names:
+                cell.value = names.get(cell.value, cell.value)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border
+        sheet.row_dimensions[1].height = 32
+
+    def finish(sheet, max_width=60):
+        """Column widths, freeze the header row and put a filter on every column header."""
+        for idx, col_cells in enumerate(sheet.columns, start=1):
+            longest = max((len(line) for c in col_cells if c.value is not None
+                           for line in str(c.value).split("\n")), default=0)
+            sheet.column_dimensions[get_column_letter(idx)].width = min(max(longest, 10), max_width) + 4
+        sheet.freeze_panes = "A2"
+        if sheet.max_row >= 1 and sheet.max_column >= 1:
+            sheet.auto_filter.ref = f"A1:{get_column_letter(sheet.max_column)}{max(sheet.max_row, 2)}"
 
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        # ---------- sheet 1: Mapping - where is every memname in the PDF files ----------
         df.to_excel(writer, index=False, sheet_name="Mapping")
         ws = writer.sheets["Mapping"]
-
-        thin = Side(style="thin", color="000000")
-        border = Border(left=thin, right=thin, top=thin, bottom=thin)
-        header_fill = PatternFill("solid", start_color="FFD966", end_color="FFD966")
-        red_fill = PatternFill("solid", start_color="F8CBAD", end_color="F8CBAD")
-
-        for cell in ws[1]:
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-            cell.border = border
-
+        style_header(ws)
         for excel_row, is_missing in enumerate(missing_flags, start=2):
             lines = 1
             for cell in ws[excel_row]:
@@ -1278,45 +1328,27 @@ def save_mapping_excel(rows, path, replaced, changes=None):
                     cell.fill = red_fill
                     cell.font = Font(bold=True)
             ws.row_dimensions[excel_row].height = 15 * lines
+        finish(ws, max_width=70)
 
-        for idx, col_cells in enumerate(ws.columns, start=1):
-            longest = max(
-                (len(line) for c in col_cells if c.value is not None
-                 for line in str(c.value).split("\n")),
-                default=0,
-            )
-            ws.column_dimensions[get_column_letter(idx)].width = longest + 4
-
-        ws.freeze_panes = "A2"
-
-        # second sheet: DATA_REPLACEMENT and ">" rules and how often they were used
-        pd.DataFrame(replaced, columns=REPLACED_COLUMNS).to_excel(
+        # ---------- sheet 2: Replaced_Values - values that were replaced ----------
+        pd.DataFrame(replaced, columns=REPLACED_COLUMNS, dtype=object).to_excel(
             writer, index=False, sheet_name="Replaced_Values")
         rs = writer.sheets["Replaced_Values"]
-        for cell in rs[1]:
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
-            cell.border = border
+        style_header(rs, REPLACED_DISPLAY)
         for row in rs.iter_rows(min_row=2):
             for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                cell.border = border
                 if isinstance(cell.value, str) and cell.value.startswith("="):
-                    cell.data_type = "s"
-        for idx, col_cells in enumerate(rs.columns, start=1):
-            longest = max((len(str(c.value)) for c in col_cells if c.value is not None), default=0)
-            rs.column_dimensions[get_column_letter(idx)].width = longest + 4
-        rs.freeze_panes = "A2"
+                    cell.data_type = "s"            # text, not a formula
+        finish(rs)
 
-        # third sheet: everything that was changed / altered in the PDF pages compared with the config
+        # ---------- sheet 3: Changes_Log - everything that differs from the config ----------
         changes = group_changes(changes)
         pd.DataFrame(changes, columns=CHANGES_COLUMNS, dtype=object).to_excel(
             writer, index=False, sheet_name="Changes_Log")
         cs = writer.sheets["Changes_Log"]
-        for cell in cs[1]:
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-            cell.border = border
-        block_fill = PatternFill("solid", start_color="EDEDED", end_color="EDEDED")
+        style_header(cs, CHANGES_DISPLAY)
         thick_top = Border(left=thin, right=thin, bottom=thin, top=Side(style="medium", color="000000"))
         block_no, previous = -1, None
         for excel_row, row in enumerate(cs.iter_rows(min_row=2), start=2):
@@ -1329,15 +1361,38 @@ def save_mapping_excel(rows, path, replaced, changes=None):
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
                 cell.border = thick_top if new_block else border      # line between memnames
                 if block_no % 2:
-                    cell.fill = block_fill                            # every second memname shaded
+                    cell.fill = grey_fill                             # every second memname shaded
                 if isinstance(cell.value, str) and cell.value.startswith("="):
-                    cell.data_type = "s"            # text, not a formula
-        for idx, col_cells in enumerate(cs.columns, start=1):
-            longest = max((len(str(c.value)) for c in col_cells if c.value is not None), default=0)
-            cs.column_dimensions[get_column_letter(idx)].width = min(longest, 70) + 4
-        cs.freeze_panes = "A2"
-        if changes:
-            cs.auto_filter.ref = cs.dimensions
+                    cell.data_type = "s"
+        finish(cs)
+
+        # ---------- sheet 4: How_to_read - short explanation of this file ----------
+        n_missing = sum(1 for m in missing_flags if m)
+        guide = [
+            ("Sheet", "What it shows", "How to use it"),
+            ("Mapping", f"One row per memname ({len(rows)} rows, {n_missing} not created). "
+                        "Shows which PDF file it is in and on which pages.",
+             "Use the filter arrows in the header row. Red rows = no PDF was created (sheet not found in config)."),
+            ("Replaced_Values", f"Every value that was replaced by a rule ({len(replaced)} rows): "
+                                "DATA_REPLACEMENT rules and the '>' rule for largest values.",
+             "'Rows changed' = how many cells changed. 0 means the rule matched nothing."),
+            ("Changes_Log", f"Everything in the PDF that differs from the config file ({len(changes)} rows): "
+                            "fonts, number formats, hidden / removed columns, widths, splits and so on.",
+             "Rows with MemName '(All PDFs)' are settings for all PDFs. Filter 'MemName' to see one table, "
+                             "or filter 'What changed' to see one kind of change."),
+        ]
+        gs = writer.book.create_sheet("How_to_read")
+        for r in guide:
+            gs.append(list(r))
+        style_header(gs)
+        for row in gs.iter_rows(min_row=2):
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                cell.border = border
+        gs.column_dimensions["A"].width = 20
+        gs.column_dimensions["B"].width = 70
+        gs.column_dimensions["C"].width = 70
+        gs.freeze_panes = "A2"
 
 
 # ===== READING THE CONFIG WORKBOOK =====
@@ -1645,7 +1700,7 @@ def generate_single_reports(input_file, config_file, output_folder,
     for k, v in inputs["fonts"].items():
         if k not in VALID_FONT_KEYS:
             print(f" WARNING: FONT_OPTION id '{k}' not understood (expected T_FACE, F_SIZE, B_WEIGHT ...)")
-    for k in ("T", "F", "B"):
+    for k in ("T", "F", "B", "V"):
         print(f" Font {k}: {fonts[k][0]}, {fonts[k][1]} pt" + (f"  ({fonts[k][2]})" if fonts[k][2] else ""))
     coverage = inputs["coverage"]
 
@@ -1680,22 +1735,19 @@ def generate_single_reports(input_file, config_file, output_folder,
             "MemName": memname, "Change Type": kind, "Item": item, "Config Value": before,
             "Shown In PDF": after, "Count": count, "Details": details})
 
-    roles = {"T": "Title lines", "F": "Footnotes", "B": "Font group B"}
-    for k in ("T", "F", "B"):
-        role = roles[k]
-        if k == BODY_FONT_KEY:
-            role += " + table text"
-        if k == HEADER_FONT_KEY:
-            role += " + table column headers"
-        fo = inputs["fonts"]
-        asked = " / ".join(x for x in (fo.get(f"{k}_FACE", ""), fo.get(f"{k}_WEIGHT", ""), fo.get(f"{k}_STYLE", ""),
-                                       f"size {fo[f'{k}_SIZE']}" if fo.get(f"{k}_SIZE", "") != "" else "") if x)
+    roles = {"T": "Page header lines", "F": "Footnotes", "B": "Table column headers",
+             "V": "Table cell values"}
+    fo = inputs["fonts"]
+    for k in ("T", "F", "B", "V"):
+        src = "F" if k == "V" else k
+        asked = " / ".join(x for x in (fo.get(f"{src}_WEIGHT", ""), fo.get(f"{src}_STYLE", ""),
+                                       f"size {fo[f'{src}_SIZE']}" if fo.get(f"{src}_SIZE", "") != "" else "") if x)
         name, pts, path = fonts[k]
-        details = f"Font file: {path}" if path else "Built-in PDF font"
-        face = fo.get(f"{k}_FACE", "")
-        if face and not path and face.lower() not in BUILTIN_FACES:
-            details = f"Font '{face}' not found on this computer - built-in font used"
-        note(ALL, "Font (FONT_OPTION)", f"{k}: {role}", asked or "(default)", f"{name}, {pts:g} pt", details=details)
+        details = f"Font face is fixed: {FIXED_FACES[k]}. " + (f"Font file: {path}" if path else "Built-in PDF font used")
+        if k == "B":
+            details += f". Column headers are {HEADER_EXTRA_PT:g} pt bigger than the cell values"
+        note(ALL, "Font (fixed)", f"{k}: {roles[k]}", asked or "(default)", f"{FIXED_FACES[k]}, {pts:g} pt",
+             details=details)
     note(ALL, "Number format (Decimal_Value)", "All numbers",
          f"{inputs['digits']}.{inputs['decimals']} (digits.decimals)", "",
          details="Whole numbers of the config stay whole, decimal numbers get the decimals, "
