@@ -1,11 +1,17 @@
 """Compare the first 4 columns of two CSVs and build a Power BI project (.pbip).
 
-Usage: python compare_premium.py bedcat.csv powerbi.csv [output_folder]
+Usage: set the file paths below, then run: python compare_premium.py
 Needs: pip install pandas
 """
 import json, sys
 from pathlib import Path
 import pandas as pd
+
+# ===== PUT YOUR FILE PATHS HERE (keep the r before the quotes) =====
+BEDCAT_CSV = r"C:\path\to\bedcat.csv"
+POWERBI_CSV = r"C:\path\to\powerbi.csv"
+OUTPUT_FOLDER = r"powerbi_comparison"
+# ===================================================================
 
 COLS = ["Bucket", "Pre", "Post", "Change"]
 PREMIUM_TOL = 0.5    # gaps up to 0.5 are treated as rounding
@@ -138,10 +144,8 @@ def build_report(df):
 
 
 def main():
-    if len(sys.argv) < 3:
-        sys.exit(__doc__)
-    out = Path(sys.argv[3] if len(sys.argv) > 3 else "powerbi_comparison")
-    df = compare(load(sys.argv[1]), load(sys.argv[2]))
+    out = Path(OUTPUT_FOLDER)
+    df = compare(load(BEDCAT_CSV), load(POWERBI_CSV))
     out.mkdir(parents=True, exist_ok=True)
     df.to_csv(out / "comparison_result.csv", index=False)
 
@@ -161,4 +165,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
