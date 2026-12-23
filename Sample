@@ -1,10 +1,62 @@
-Hi Stephanie,
 
-Hope you are doing well!
+import pandas as pd
+import os
+import glob
 
-Thank you for sharing your inputs on the findings.
+# ==========================================
+# USER INPUT
+# ==========================================
 
-Additionally, regarding Scheduled Valuables, just wanted to confirm whether there is any reference file or export available to validate the "Yes" factor present in the config, as we have validated the factors corresponding to Diminution in Value set to "No" using the Constant Table reports.
+folder_path = r"C:\Users\YourName\Documents\CSV_Files"
 
-Regards,  
-Abhishek
+output_file = os.path.join(folder_path, "Merged_Output.xlsx")
+
+# ==========================================
+# MERGE CSV FILES INTO EXCEL
+# ==========================================
+
+csv_files = glob.glob(os.path.join(folder_path, "*.csv"))
+
+if not csv_files:
+    print("No CSV files found in the specified folder.")
+
+else:
+    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+
+        used_sheet_names = set()
+
+        for file in csv_files:
+
+            # Read CSV
+            df = pd.read_csv(file)
+
+            # Get CSV filename without extension
+            sheet_name = os.path.splitext(os.path.basename(file))[0]
+
+            # Excel sheet names cannot exceed 31 characters
+            sheet_name = sheet_name[:31]
+
+            # Ensure unique sheet names
+            original_name = sheet_name
+            counter = 1
+
+            while sheet_name.lower() in used_sheet_names:
+                suffix = f"_{counter}"
+                sheet_name = original_name[:31-len(suffix)] + suffix
+                counter += 1
+
+            used_sheet_names.add(sheet_name.lower())
+
+            # Write to Excel worksheet
+            df.to_excel(
+                writer,
+                sheet_name=sheet_name,
+                index=False
+            )
+
+            print(f"Processed: {os.path.basename(file)}")
+
+    print("\n================================")
+    print("All CSV files merged successfully!")
+    print(f"Output file: {output_file}")
+    print("================================")
