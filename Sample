@@ -1,62 +1,256 @@
 
-import pandas as pd
 import os
-import glob
+import re
+import pandas as pd
+from pathlib import Path
 
-# ==========================================
+# ============================================================
 # USER INPUT
-# ==========================================
+# ============================================================
 
-folder_path = r"C:\Users\YourName\Documents\CSV_Files"
+folder_path = r"C:\Your\Main\Folder\Path"
 
-output_file = os.path.join(folder_path, "Merged_Output.xlsx")
+output_file = os.path.join(
+    folder_path,
+    "BEDCAT_Merged_Output.xlsx"
+)
 
-# ==========================================
-# MERGE CSV FILES INTO EXCEL
-# ==========================================
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
 
-csv_files = glob.glob(os.path.join(folder_path, "*.csv"))
+def clean_sheet_name(name):
+    """Remove characters not allowed in Excel sheet names."""
 
-if not csv_files:
-    print("No CSV files found in the specified folder.")
+    name = re.sub(r'[\[\]:*?/\\]', '-', name)
+    name = name.strip().strip("'")
 
-else:
-    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+    return name[:31] or "Sheet"
 
-        used_sheet_names = set()
 
-        for file in csv_files:
+def get_unique_sheet_name(name, used_names):
+    """Ensure sheet names are unique and within 31 characters."""
 
-            # Read CSV
-            df = pd.read_csv(file)
+    name = clean_sheet_name(name)
+    original_name = name
+    counter = 1
 
-            # Get CSV filename without extension
-            sheet_name = os.path.splitext(os.path.basename(file))[0]
+    while name.lower() in used_names:
 
-            # Excel sheet names cannot exceed 31 characters
-            sheet_name = sheet_name[:31]
+        suffix = f"-{counter}"
+        name = original_name[:31 - len(suffix)] + suffix
+        counter += 1
 
-            # Ensure unique sheet names
-            original_name = sheet_name
-            counter = 1
+    used_names.add(name.lower())
 
-            while sheet_name.lower() in used_sheet_names:
-                suffix = f"_{counter}"
-                sheet_name = original_name[:31-len(suffix)] + suffix
-                counter += 1
+    return name
 
-            used_sheet_names.add(sheet_name.lower())
 
-            # Write to Excel worksheet
-            df.to_excel(
-                writer,
-                sheet_name=sheet_name,
-                index=False
+def get_file_type(filename):
+    """Identify average or policy CSV."""
+
+    filename = filename.lower()
+
+    if "policy" in filename:
+        return "ply"
+
+    if "average" in filename or "world - average" in filename:
+        return "avg"
+
+    return None
+
+
+def get_aerial_attribute(filename):
+    """
+    Extract the attribute between UT- and
+    average-premium / policy-distribution.
+    """
+
+    name = Path(filename).stem
+
+    # Remove UT- prefix
+    name = re.sub(r"^UT-", "", name, flags=re.IGNORECASE)
+
+    # Remove metric suffix
+    name = re.sub(
+        r"-(average-premium|policy-distribution)(-ut)?$",
+        "",
+        name,
+        flags=re.IGNORECASE
+    )
+
+    # Special naming conventions
+    aliases = {
+        "roof-appearance": "roof-app"
+    }
+
+    key = name.lower()
+
+    if key in aliases:
+        return aliases[key]
+
+    return re.sub(r"[^a-zA-Z0-9]+", "-", name).strip("-").lower()
+
+
+def generate_sheet_name(csv_path, root_folder):
+    """Generate sheet name according to folder and file."""
+
+    filename = os.path.basename(csv_path)
+    parent_folder = os.path.dirname(csv_path)
+
+    file_type = get_file_type(filename)
+
+    # Get folder hierarchy relative to main folder
+    relative_folder = os.path.relpath(parent_folder, root_folder)
+    folder_parts = Path(relative_folder).parts
+
+    # --------------------------------------------------------
+    # CASE 1: AERIAL FOLDER
+    # --------------------------------------------------------
+
+    if any(part.lower() == "aerial" for part in folder_parts):
+
+        if file_type:
+            attribute = get_aerial_attribute(filename)
+            return f"{file_type}-{attribute}"
+
+    # --------------------------------------------------------
+    # CASE 2: SEGMENT-VIEW FOLDERS
+    # --------------------------------------------------------
+
+    if file_type:
+
+        # Find the nearest segment-view folder
+        segment_folder = None
+
+        for part in reversed(folder_parts):
+            if part.lower().startswith("segment-view-"):
+                segment_folder = part
+                break
+
+        if segment_folder:
+
+            # Remove segment-view- from folder name
+            folder_suffix = re.sub(
+                r"^segment-view-",
+                "",
+                segment_folder,
+                flags=re.IGNORECASE
             )
 
-            print(f"Processed: {os.path.basename(file)}")
+            return f"{file_type}-{folder_suffix}"
 
-    print("\n================================")
-    print("All CSV files merged successfully!")
-    print(f"Output file: {output_file}")
-    print("================================")
+    # --------------------------------------------------------
+    # CASE 3: FALLBACK
+    # --------------------------------------------------------
+
+    return Path(filename).stem
+
+
+# ============================================================
+# MAIN PROCESS
+# ============================================================
+
+def merge_csv_files():
+
+    root = Path(folder_path)
+
+    if not root.exists():
+        print("ERROR: Folder path does not exist.")
+        return
+
+    # Recursively find all CSV files
+    csv_files = sorted(
+        file for file in root.rglob("*")
+        if file.is_file()
+        and file.suffix.lower() == ".csv"
+    )
+
+    if not csv_files:
+        print("No CSV files found.")
+        return
+
+    used_names = set()
+    successful = 0
+    failed = []
+
+    print(f"\nTotal CSV files found: {len(csv_files)}")
+    print("=" * 60)
+
+    # Create Excel workbook
+    with pd.ExcelWriter(
+        output_file,
+        engine="openpyxl"
+    ) as writer:
+
+        for csv_file in csv_files:
+
+            try:
+
+                # Generate worksheet name
+                proposed_name = generate_sheet_name(
+                    str(csv_file),
+                    str(root)
+                )
+
+                sheet_name = get_unique_sheet_name(
+                    proposed_name,
+                    used_names
+                )
+
+                # Read CSV with encoding fallback
+                try:
+                    df = pd.read_csv(csv_file, encoding="utf-8-sig")
+                except UnicodeDecodeError:
+                    df = pd.read_csv(csv_file, encoding="cp1252")
+
+                # Write data into Excel
+                df.to_excel(
+                    writer,
+                    sheet_name=sheet_name,
+                    index=False
+                )
+
+                successful += 1
+
+                print(
+                    f"SUCCESS | {csv_file.name} "
+                    f"--> {sheet_name}"
+                )
+
+            except Exception as e:
+
+                failed.append((csv_file, str(e)))
+
+                print(
+                    f"FAILED  | {csv_file.name} "
+                    f"--> {e}"
+                )
+
+    # ========================================================
+    # FINAL SUMMARY
+    # ========================================================
+
+    print("\n" + "=" * 60)
+    print("CSV MERGING COMPLETED")
+    print("=" * 60)
+
+    print(f"Total CSV files : {len(csv_files)}")
+    print(f"Successful      : {successful}")
+    print(f"Failed          : {len(failed)}")
+
+    print(f"\nExcel File: {output_file}")
+
+    if failed:
+        print("\nFiles with errors:")
+
+        for file, error in failed:
+            print(f"{file.name}: {error}")
+
+
+# ============================================================
+# EXECUTION
+# ============================================================
+
+if __name__ == "__main__":
+    merge_csv_files()
