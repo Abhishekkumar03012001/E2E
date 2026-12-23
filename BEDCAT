@@ -3,14 +3,15 @@
 Usage: set the file paths below, then run: python compare_premium.py
 Needs: pip install pandas
 """
-import json, sys
+import json, re, shutil, sys
 from pathlib import Path
 import pandas as pd
 
 # ===== PUT YOUR FILE PATHS HERE (keep the r before the quotes) =====
 BEDCAT_CSV = r"C:\path\to\bedcat.csv"
 POWERBI_CSV = r"C:\path\to\powerbi.csv"
-OUTPUT_FOLDER = r"powerbi_comparison"
+OUTPUT_FOLDER = r"powerbi_comparison"   # keep the same to add pages to one report
+SHEET_NAME = "UT CovA"                  # new name = new page, same name = replace
 # ===================================================================
 
 COLS = ["Bucket", "Pre", "Post", "Change"]
@@ -71,28 +72,26 @@ def m_value(v):
     return repr(float(v))
 
 
-def build_model(df):
+def build_table(sheet, df):
     text = {"Bucket", "Status"}
     types = ", ".join(f'#"{c}" = {"text" if c in text else "number"}' for c in df.columns)
     rows = ",\n".join("{" + ", ".join(m_value(v) for v in r) + "}"
                       for r in df.itertuples(index=False))
     columns = [{"name": c, "sourceColumn": c, "summarizeBy": "none",
                 "dataType": "string" if c in text else "double"} for c in df.columns]
-    measures = [{"name": f"{label} {suffix}", "formatString": "#,##0.00",
-                 "expression": f"SUM(Data[{col} {s}])"}
+    measures = [{"name": f"{label} {suffix} ({sheet})", "formatString": "#,##0.00",
+                 "expression": f"SUM('{sheet}'[{col} {s}])"}
                 for col, label in (("Pre", "Premium Pre"), ("Post", "Premium Post"), ("Change", "Change %"))
                 for s, suffix in (("BEDCAT", "BEDCAT"), ("PowerBI", "PowerBI"), ("Diff", "Difference"))]
-    measures.append({"name": "Mismatched Rows", "formatString": "0",
-                     "expression": 'COUNTROWS(FILTER(Data, Data[Status] <> "Match")) + 0'})
+    measures.append({"name": f"Mismatched Rows ({sheet})", "formatString": "0",
+                     "expression": f"COUNTROWS(FILTER('{sheet}', '{sheet}'[Status] <> \"Match\")) + 0"})
     source = f"let Source = #table(type table [{types}], {{\n{rows}\n}}) in Source"
-    return {"compatibilityLevel": 1550, "model": {
-        "culture": "en-US", "defaultPowerBIDataSourceVersion": "powerBI_V3",
-        "tables": [{"name": "Data", "columns": columns, "measures": measures,
-                    "partitions": [{"name": "Data", "mode": "import",
-                                    "source": {"type": "m", "expression": source}}]}]}}
+    return {"name": sheet, "columns": columns, "measures": measures,
+            "partitions": [{"name": sheet, "mode": "import",
+                            "source": {"type": "m", "expression": source}}]}
 
 
-def visual(name, kind, title, box, roles):
+def visual(table, name, kind, title, box, roles):
     """roles = {role: [(field, is_measure), ...]}"""
     x, y, w, h = box
     pos = {"x": x, "y": y, "z": 0, "width": w, "height": h}
@@ -100,13 +99,13 @@ def visual(name, kind, title, box, roles):
     for role, fields in roles.items():
         projections[role] = []
         for field, is_measure in fields:
-            ref = f"Data.{field}"
+            ref = f"{table}.{field}"
             projections[role].append({"queryRef": ref})
             select.append({"Measure" if is_measure else "Column": {
                 "Expression": {"SourceRef": {"Source": "d"}}, "Property": field}, "Name": ref})
     config = {"name": name, "layouts": [{"id": 0, "position": pos}], "singleVisual": {
         "visualType": kind, "projections": projections,
-        "prototypeQuery": {"Version": 2, "From": [{"Name": "d", "Entity": "Data", "Type": 0}],
+        "prototypeQuery": {"Version": 2, "From": [{"Name": "d", "Entity": table, "Type": 0}],
                            "Select": select},
         "vcObjects": {"title": [{"properties": {
             "show": {"expr": {"Literal": {"Value": "true"}}},
@@ -114,50 +113,72 @@ def visual(name, kind, title, box, roles):
     return {**pos, "config": json.dumps(config), "filters": "[]"}
 
 
-def build_report(df):
-    bucket = [("Bucket", False)]
-
+def build_page(number, sheet, df):
     def pair(label):
-        return [(f"{label} BEDCAT", True), (f"{label} PowerBI", True)]
+        return [(f"{label} BEDCAT ({sheet})", True), (f"{label} PowerBI ({sheet})", True)]
 
     def chart(name, kind, title, box, fields):
-        return visual(name, kind, title, box, {"Category": bucket, "Y": fields})
+        return visual(sheet, f"{name}{number}", kind, title, box,
+                      {"Category": [("Bucket", False)], "Y": fields})
 
-    overview = [
+    visuals = [
         chart("pre", "clusteredColumnChart", "Premium Pre: BEDCAT vs PowerBI", (10, 10, 625, 345), pair("Premium Pre")),
         chart("post", "clusteredColumnChart", "Premium Post: BEDCAT vs PowerBI", (645, 10, 625, 345), pair("Premium Post")),
         chart("chg", "lineChart", "Premium Change %: BEDCAT vs PowerBI", (10, 365, 940, 345), pair("Change %")),
-        visual("count", "card", "Rows that do not match", (960, 365, 310, 345),
-               {"Values": [("Mismatched Rows", True)]}),
-    ]
-    differences = [
-        chart("dpre", "clusteredColumnChart", "Difference (PowerBI minus BEDCAT)", (10, 10, 1260, 300),
-              [("Premium Pre Difference", True), ("Premium Post Difference", True)]),
-        visual("table", "tableEx", "Row by row detail", (10, 320, 1260, 390),
+        visual(sheet, f"count{number}", "card", "Rows that do not match", (960, 365, 310, 345),
+               {"Values": [(f"Mismatched Rows ({sheet})", True)]}),
+        chart("diff", "clusteredColumnChart", "Difference (PowerBI minus BEDCAT)", (10, 720, 1260, 300),
+              [(f"Premium Pre Difference ({sheet})", True), (f"Premium Post Difference ({sheet})", True)]),
+        visual(sheet, f"table{number}", "tableEx", "Row by row detail", (10, 1030, 1260, 420),
                {"Values": [(c, False) for c in df.columns]}),
     ]
-    sections = [{"name": f"page{i}", "displayName": title, "displayOption": 1, "width": 1280,
-                 "height": 720, "config": "{}", "filters": "[]", "visualContainers": v}
-                for i, (title, v) in enumerate((("Overview", overview), ("Differences", differences)), 1)]
-    return {"config": json.dumps({"version": "5.43", "themeCollection": {}}),
-            "layoutOptimization": 0, "sections": sections}
+    return {"name": f"page{number}", "displayName": sheet, "displayOption": 2, "width": 1280,
+            "height": 1460, "config": "{}", "filters": "[]", "visualContainers": visuals}
+
+
+def save_history(out, sheet, df):
+    """Keep every sheet's data so the whole report can be rebuilt on each run."""
+    path = out / "sheets.json"
+    sheets = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    new = {"name": sheet, "columns": list(df.columns),
+           "rows": json.loads(df.to_json(orient="values", double_precision=15))}
+    names = [x["name"].lower() for x in sheets]
+    if sheet.lower() in names:
+        sheets[names.index(sheet.lower())] = new
+    else:
+        sheets.append(new)
+    write_json(path, sheets)
+    return [(x["name"], pd.DataFrame(x["rows"], columns=x["columns"])) for x in sheets]
 
 
 def main():
     out = Path(OUTPUT_FOLDER)
+    sheet = SHEET_NAME.strip()
+    if not re.fullmatch(r"[A-Za-z0-9 _-]{1,50}", sheet):
+        sys.exit("SHEET_NAME: use 1-50 letters, numbers, spaces, - or _")
     df = compare(load(BEDCAT_CSV), load(POWERBI_CSV))
     out.mkdir(parents=True, exist_ok=True)
-    df.to_csv(out / "comparison_result.csv", index=False)
+    df.to_csv(out / f"{sheet}_result.csv", index=False)
+    sheets = save_history(out, sheet, df)
 
     name = "PremiumComparison"
+    # remove what Power BI Desktop saved earlier, so it cannot override the new files
+    for old in (f"{name}.Report/definition", f"{name}.SemanticModel/definition",
+                f"{name}.SemanticModel/.pbi"):
+        shutil.rmtree(out / old, ignore_errors=True)
     write_json(out / f"{name}.pbip", {"version": "1.0",
                "artifacts": [{"report": {"path": f"{name}.Report"}}],
                "settings": {"enableAutoRecovery": True}})
     write_json(out / f"{name}.Report" / "definition.pbir", {"version": "4.0",
                "datasetReference": {"byPath": {"path": f"../{name}.SemanticModel"}}})
-    write_json(out / f"{name}.Report" / "report.json", build_report(df))
+    write_json(out / f"{name}.Report" / "report.json", {
+        "config": json.dumps({"version": "5.43", "themeCollection": {}}), "layoutOptimization": 0,
+        "sections": [build_page(i, n, d) for i, (n, d) in enumerate(sheets, 1)]})
     write_json(out / f"{name}.SemanticModel" / "definition.pbism", {"version": "1.0", "settings": {}})
-    write_json(out / f"{name}.SemanticModel" / "model.bim", build_model(df))
+    write_json(out / f"{name}.SemanticModel" / "model.bim", {"compatibilityLevel": 1550, "model": {
+        "culture": "en-US", "defaultPowerBIDataSourceVersion": "powerBI_V3",
+        "tables": [build_table(n, d) for n, d in sheets]}})
+    print(f"Pages in report: {', '.join(n for n, _ in sheets)}")
 
     print(df[["Bucket", "Pre Diff", "Post Diff", "Change Diff", "Status"]].to_string(index=False))
     print(f"\nOpen {(out / (name + '.pbip')).resolve()} in Power BI Desktop, then click Refresh.")
