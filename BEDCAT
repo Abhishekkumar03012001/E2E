@@ -17,6 +17,7 @@ PREMIUM_TOL = 0.5        # premium gaps up to 0.5 are treated as rounding
 DIST_TOL = 0.0           # distribution: any gap at 2 decimals counts
 CHANGE_TOL = 0.0         # line chart value: any gap at 2 decimals counts
 GOLD, NAVY, ALERT, RED = "#F2B90F", "#12122B", "#C00000", "#FFC7CE"
+PURPLE, LILAC = "#7B2CBF", "#DCC6F0"     # bucket exists in only one source
 SRC = ("BEDCAT", "PowerBI")
 
 
@@ -57,6 +58,10 @@ def compare(bedcat_path, powerbi_path, bar_tol, columns):
         df[f"{c} Flag"] = (gap.abs().gt(tol) | gap.isna()).astype(int)
     flags = df[["A Flag", "B Flag", "C Flag"]]
     df["Status"] = flags.apply(lambda r: ", ".join(dict.fromkeys(l for l, f in zip(labels, r) if f)) or "Match", axis=1)
+    for only, src in ((m["Bucket PowerBI"].isna(), "BEDCAT"), (m["Bucket BEDCAT"].isna(), "PowerBI")):
+        df.loc[only, "Status"] = f"Bucket mismatch: only in {src}"
+        df.loc[only, "Bucket"] = df.loc[only, "Bucket"] + f" ({src} only)"
+    df["Only Flag"] = (m["Bucket BEDCAT"].isna() | m["Bucket PowerBI"].isna()).astype(int)
     return {"labels": labels, "columns": list(df.columns),
             "rows": json.loads(df.to_json(orient="values", double_precision=15))}
 
@@ -89,11 +94,17 @@ def build_table(table, df, labels):
             add(f"{label} {src}", f"SUM({t}[{c} {src}])")
     for src in SRC:
         add(src, f"ABS(SUM({t}[C {src}]))")
-    add("Differs", f"IF(MAX({t}[C Flag]) = 1, ABS(SUM({t}[C PowerBI])))")
+    add("Differs", f"IF(MAX({t}[C Flag]) = 1 && MAX({t}[Only Flag]) = 0, ABS(SUM({t}[C PowerBI])))")
     add("Difference", f"SUM({t}[C Diff])")
+    only = f"MAX({t}[Only Flag]) = 1"
+    height = df[["A Diff", "B Diff"]].abs().max().max()         # marker height for mismatch bars
+    height = float(height) if height > 0 else 1.0
+    add("Mismatch bar", f"IF({only}, {height!r})")
+    add("Mismatch point", f"IF({only}, ABS(COALESCE(SUM({t}[C BEDCAT]), SUM({t}[C PowerBI]))))")
     for c in "ABC":
         measures.append({"name": f"{c} colour ({table})",
-                         "expression": f'IF(MAX({t}[{c} Flag]) = 1, "{RED}")'})
+                         "expression": f'IF({only}, "{LILAC}", IF(MAX({t}[{c} Flag]) = 1, "{RED}"))'})
+    measures.append({"name": f"Row colour ({table})", "expression": f'IF({only}, "{LILAC}")'})
     add("Compared", f"COUNTROWS({t})", "0")
     add("Differing", f'COUNTROWS(FILTER({t}, {t}[Status] <> "Match")) + 0', "0")
     return {"name": table, "columns": columns, "measures": measures,
@@ -160,22 +171,29 @@ def charts(table, key, title, y, df, labels):
     points = [fill(f"{x} gap", code) for x, code in shown]
     if len(shown) == 1:                                # a single series needs an unselected colour
         points.insert(0, {"properties": {"fill": colour(GOLD)}})
+    missing = bool(df["Only Flag"].any())
+    extra = [("Mismatch bar", True, "Bucket mismatch")] if missing else []
+    if missing:
+        points.append(fill("Mismatch bar", PURPLE))
     bars = visual(
         table, f"{key}_bar", "clusteredColumnChart", f"{title}: {' and '.join(x for x, _ in shown)} difference", (10, y, 630, 272),
         {"Category": bucket,
-         "Y": [(f"{x} gap", True, f"{x} difference") for x, _ in shown],
+         "Y": [(f"{x} gap", True, f"{x} difference") for x, _ in shown] + extra,
          "Tooltips": [(f"{l} {s}", True, f"{l} {s}") for l, _ in shown for s in SRC]},
         {"dataPoint": points, "legend": legend, "valueAxis": grid,
          "labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"),
-                                    "labelDisplayUnits": lit("1D"), "fontSize": lit("8D")}}]})
+                                    "labelDisplayUnits": lit("1D"), "fontSize": lit("8D")}},
+                    {"properties": {"showSeries": lit("false")}, "selector": ref("Mismatch bar")}]})
 
     down = df.loc[(df["C BEDCAT"] < 0) | (df["C PowerBI"] < 0), "Bucket"]
     note = "; decrease: " + ", ".join(str(x).split(".", 1)[-1].strip() for x in down) if len(down) else ""
     series = (("BEDCAT", GOLD, "4L", "solid", "4D"), ("PowerBI", NAVY, "2L", "dashed", "3D"),
               ("Differs", ALERT, "0L", "solid", "9D"))
+    if missing:
+        series += (("Mismatch point", PURPLE, "0L", "solid", "9D"),)
     line = visual(
-        table, f"{key}_line", "lineChart", f"{c} (red = differs{note})", (648, y, 622, 272),
-        {"Category": bucket, "Y": [(s[0], True, s[0]) for s in series],
+        table, f"{key}_line", "lineChart", f"{c} (red = differs, purple = bucket mismatch{note})", (648, y, 622, 272),
+        {"Category": bucket, "Y": [(s[0], True, s[0].replace("Mismatch point", "Bucket mismatch")) for s in series],
          "Tooltips": [("Difference", True, "Difference")]},
         {"dataPoint": [fill(s[0], s[1]) for s in series], "legend": legend,
          "valueAxis": grid, "categoryAxis": grid,
@@ -187,7 +205,8 @@ def charts(table, key, title, y, df, labels):
                      "selector": ref("BEDCAT")},
                     {"properties": {"labelPosition": quoted("Under"), "color": colour(NAVY)},
                      "selector": ref("PowerBI")},
-                    {"properties": {"showSeries": lit("false")}, "selector": ref("Differs")}]})
+                    {"properties": {"showSeries": lit("false")}, "selector": ref("Differs")},
+                    {"properties": {"showSeries": lit("false")}, "selector": ref("Mismatch point")}]})
     return [bars, line]
 
 
@@ -197,9 +216,9 @@ def detail_table(table, name, title, box, df, labels, hidden):
              and not (labels[2] in labels[:2] and c.startswith("C "))]    # no repeated column
     fields = [(c, False, f"{real[c[0]]} {c[2:]}" if c[:2] in ("A ", "B ", "C ") else c) for c in shown]
     highlight = [{"properties": {"backColor": {"solid": {"color": {"expr": {"Measure": {
-        "Expression": {"SourceRef": {"Entity": table}}, "Property": f"{c[0]} colour ({table})"}}}}}},
+        "Expression": {"SourceRef": {"Entity": table}}, "Property": f"{c[0] if c[:2] in ('A ', 'B ', 'C ') else 'Row'} colour ({table})"}}}}}},
         "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}], "metadata": f"{table}.{c}"}}
-        for c in shown if c[:2] in ("A ", "B ", "C ")]
+        for c in shown]
     return visual(table, name, "tableEx", title, box, {"Values": fields},
                   {"values": highlight, "grid": [{"properties": {"textSize": lit("8D")}}],
                    "total": [{"properties": {"totals": lit("false")}}]}, hidden=hidden)
@@ -253,6 +272,8 @@ def main():
             data = item[kind]
             df = pd.DataFrame(data["rows"], columns=data["columns"])
             table, labels = f"{name} {kind}", data["labels"]
+            if "Only Flag" not in df:                  # pages saved by the earlier version
+                df["Only Flag"] = 0
             tables.append(build_table(table, df, labels))
             key = f"p{len(pages)}_{i}"
             for j, (field, text) in enumerate((("Compared", "buckets compared"), ("Differing", "buckets differing"))):
@@ -261,7 +282,11 @@ def main():
                                       {"Values": [(field, True, text)]}, card, GOLD, NAVY))
             top = 106 + i * 308
             heading = ("Average Premium", "Policy Distribution")[i]
-            visuals.append(banner(f"{key}_head", heading, (10, top, 1260, 28), "12pt", GOLD, NAVY))
+            odd = df.loc[df["Only Flag"] == 1, "Bucket"]
+            if len(odd):
+                heading += f"  |  {len(odd)} BUCKET MISMATCHES: " + ", ".join(str(x).split(".", 1)[-1].strip() for x in odd)
+            visuals.append(banner(f"{key}_head", heading, (10, top, 1260, 28), "12pt",
+                                  PURPLE if len(odd) else GOLD, "#FFFFFF" if len(odd) else NAVY))
             visuals += charts(table, key, kind, top + 30, df, labels)
             details.append(detail_table(table, f"{key}_table", f"{kind} details", (10, top + 30, 1260, 272),
                                         df, labels, hidden=not SHOW_TABLES))
