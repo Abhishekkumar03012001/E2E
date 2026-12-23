@@ -95,7 +95,7 @@ def build_table(sheet, df):
         return item
 
     t = f"'{sheet}'"
-    measures = [measure(f"{label} {src}", f"SUM({t}[{col} {src}])", "#,##0.00")
+    measures = [measure(f"{label} {src}", f"SUM({t}[{col} {src}])", r'0.00\%' if col == "Change" else "#,##0.00")
                 for col, label in (("Pre", "Premium Pre"), ("Post", "Premium Post"), ("Change", "Change %"))
                 for src in ("BEDCAT", "PowerBI")]
     measures += [measure(f"Differs {src}", f"IF(MAX({t}[Change Flag]) = 1, SUM({t}[Change {src}]))", "#,##0.00")
@@ -141,7 +141,7 @@ def visual(table, name, kind, title, box, roles, objects=None, bar=NAVY, text="#
         "prototypeQuery": {"Version": 2, "From": [{"Name": "d", "Entity": table, "Type": 0}],
                            "Select": select},
         "objects": objects or {},
-        "columnProperties": {f"{table}.{field}": {"displayName": re.sub(r" (BEDCAT|PowerBI)$", "", field.replace(f" ({table})", ""))}
+        "columnProperties": {f"{table}.{field}": {"displayName": field.replace(f" ({table})", "")}
                              for fields in roles.values() for field, is_measure in fields if is_measure},
         "vcObjects": {"title": [{"properties": {
             "show": lit("true"), "text": lit(f"'{title}'"), "alignment": lit("'center'"),
@@ -174,6 +174,8 @@ def build_page(number, sheet, df):
                    "valueAxis": [{"properties": {"gridlineShow": lit("true")}}],
                    "lineStyles": [{"properties": {"showMarker": lit("true"), "markerSize": lit("5D")}}],
                    **(extra or {})}
+        if len(fields) == 1:
+            objects["dataPoint"].insert(0, {"properties": {"fill": colour(fields[0][1])}})
         roles = {"Category": [("Bucket", False)], "Y": [(m(f), True) for f, _ in columns]}
         if lines:
             roles["Y2"] = [(m(f), True) for f, _ in lines]
@@ -195,13 +197,35 @@ def build_page(number, sheet, df):
 
     # Charts 1 and 2: Pre vs Pre and Post vs Post, plotting only the gap (hover shows both values)
     for i, (label, hex_code) in enumerate((("Premium Pre", GOLD), ("Premium Post", NAVY))):
-        visuals.append(chart(f"gap{i}", f"{label} Difference", (10 + i * 420, 122, 414, 256),
+        visuals.append(chart(f"gap{i}", f"{label} Difference", (10 + i * 366, 122, 360, 256),
                              [(f"{label} Gap", hex_code)], [], labels,
                              [f"{label} BEDCAT", f"{label} PowerBI"]))
-    # Chart 3: change % lines, with the gap as columns on its own axis
-    visuals.append(chart("chg", "Premium Change % and Difference", (850, 122, 420, 256),
-                         [("Change % Gap", ALERT)],
-                         [("Change % BEDCAT", GOLD), ("Change % PowerBI", TEAL)]))
+
+    # Chart 3: one line per source with its % on each point; red marks the buckets that differ
+    def ref(field):
+        return {"metadata": f"{sheet}.{m(field)}"}
+
+    series_list = (("Change % BEDCAT", GOLD), ("Change % PowerBI", NAVY), ("Differs PowerBI", ALERT))
+    objects = {
+        "dataPoint": [series(f, c) for f, c in series_list],
+        "legend": [{"properties": {"show": lit("true"), "position": lit("'Top'")}}],
+        "valueAxis": [{"properties": {"gridlineShow": lit("true")}}],
+        "categoryAxis": [{"properties": {"gridlineShow": lit("true")}}],
+        "lineStyles": [{"properties": {"showMarker": lit("true")}}] + [
+            {"properties": {"strokeWidth": lit(width), "lineStyle": lit(style), "markerSize": lit(size)},
+             "selector": ref(field)}
+            for (field, _), width, style, size in zip(series_list, ("4L", "2L", "0L"),
+                                                     ("'solid'", "'dashed'", "'solid'"), ("4D", "3D", "9D"))],
+        "labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"), "fontSize": lit("8D")}}] + [
+            {"properties": {"labelPosition": lit("'Above'"), "color": colour("#8A6500")},
+             "selector": ref("Change % BEDCAT")},
+            {"properties": {"labelPosition": lit("'Under'"), "color": colour(NAVY)},
+             "selector": ref("Change % PowerBI")},
+            {"properties": {"showSeries": lit("false")}, "selector": ref("Differs PowerBI")}]}
+    visuals.append(visual(sheet, f"chg{number}", "lineChart", "Premium Change % (red = differs)",
+                          (742, 122, 528, 256),
+                          {"Category": [("Bucket", False)], "Y": [(m(f), True) for f, _ in series_list],
+                           "Tooltips": [(m("Change % Gap"), True)]}, objects))
     shown = [c for c in df.columns if not c.endswith("Flag")]
     highlight = [{
         "properties": {"backColor": {"solid": {"color": {"expr": {"Measure": {
@@ -211,7 +235,10 @@ def build_page(number, sheet, df):
     visuals.append(visual(sheet, f"table{number}", "tableEx", "Details (highlighted cells differ)",
                           (10, 384, 1260, 332), {"Values": [(c, False) for c in shown]},
                           {"values": highlight,
-                           "grid": [{"properties": {"textSize": lit("8D"), "rowPadding": lit("0D")}}],
+                           "grid": [{"properties": {"textSize": lit("9D"), "rowPadding": lit("1D")}}],
+                           "columnHeaders": [{"properties": {"autoSizeColumnWidth": lit("false")}}],
+                           "columnWidth": [{"properties": {"value": lit("112D")},
+                                            "selector": {"metadata": f"{sheet}.{c}"}} for c in shown],
                            "total": [{"properties": {"totals": lit("false")}}]}))
     return {"name": f"page{number}", "displayName": sheet, "displayOption": 1, "width": 1280,
             "height": 720, "config": "{}", "filters": "[]", "visualContainers": visuals}
