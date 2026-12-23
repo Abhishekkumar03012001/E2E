@@ -100,6 +100,9 @@ def build_table(sheet, df):
                 for src in ("BEDCAT", "PowerBI")]
     measures += [measure(f"Differs {src}", f"IF(MAX({t}[Change Flag]) = 1, SUM({t}[Change {src}]))", "#,##0.00")
                  for src in ("BEDCAT", "PowerBI")]
+    # positive versions for the change % chart (the table keeps the real sign)
+    measures += [measure(f"{name} size", f"ABS([{name} ({sheet})])", r'0.00\%')
+                 for name in ("Change % BEDCAT", "Change % PowerBI", "Differs PowerBI")]
     measures += [measure(f"{label} Gap", f"SUM({t}[{col} Diff])", "#,##0.00")
                  for col, label in (("Pre", "Premium Pre"), ("Post", "Premium Post"), ("Change", "Change %"))]
     measures += [measure(f"{c} Colour", f'IF(MAX({t}[{c} Flag]) = 1, "{RED}")') for c in ("Pre", "Post", "Change")]
@@ -205,7 +208,9 @@ def build_page(number, sheet, df):
     def ref(field):
         return {"metadata": f"{sheet}.{m(field)}"}
 
-    series_list = (("Change % BEDCAT", GOLD), ("Change % PowerBI", NAVY), ("Differs PowerBI", ALERT))
+    series_list = (("Change % BEDCAT size", GOLD), ("Change % PowerBI size", NAVY), ("Differs PowerBI size", ALERT))
+    down = df.loc[(df["Change BEDCAT"] < 0) | (df["Change PowerBI"] < 0), "Bucket"]
+    note = "; decrease: " + ", ".join(b.split(".", 1)[-1].strip() for b in down) if len(down) else ""
     objects = {
         "dataPoint": [series(f, c) for f, c in series_list],
         "legend": [{"properties": {"show": lit("true"), "position": lit("'Top'")}}],
@@ -218,11 +223,11 @@ def build_page(number, sheet, df):
                                                      ("'solid'", "'dashed'", "'solid'"), ("4D", "3D", "9D"))],
         "labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"), "fontSize": lit("8D")}}] + [
             {"properties": {"labelPosition": lit("'Above'"), "color": colour("#8A6500")},
-             "selector": ref("Change % BEDCAT")},
+             "selector": ref("Change % BEDCAT size")},
             {"properties": {"labelPosition": lit("'Under'"), "color": colour(NAVY)},
-             "selector": ref("Change % PowerBI")},
-            {"properties": {"showSeries": lit("false")}, "selector": ref("Differs PowerBI")}]}
-    visuals.append(visual(sheet, f"chg{number}", "lineChart", "Premium Change % (red = differs)",
+             "selector": ref("Change % PowerBI size")},
+            {"properties": {"showSeries": lit("false")}, "selector": ref("Differs PowerBI size")}]}
+    visuals.append(visual(sheet, f"chg{number}", "lineChart", f"Change % size (red = differs{note})".replace("'", ""),
                           (742, 122, 528, 256),
                           {"Category": [("Bucket", False)], "Y": [(m(f), True) for f, _ in series_list],
                            "Tooltips": [(m("Change % Gap"), True)]}, objects))
