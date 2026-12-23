@@ -18,7 +18,7 @@ COLS = ["Bucket", "Pre", "Post", "Change"]
 PREMIUM_TOL = 0.5    # gaps up to 0.5 are treated as rounding
 CHANGE_TOL = 0.01    # 0.01 is ignored, 0.02 or more is highlighted
 RED = "#FFC7CE"
-BLUE, ORANGE, ALERT = "#1F4E79", "#ED7D31", "#C00000"
+GOLD, NAVY, TEAL, ALERT = "#F2B90F", "#12122B", "#4BC0C8", "#C00000"
 
 
 def load(path):
@@ -98,7 +98,10 @@ def build_table(sheet, df):
     measures = [measure(f"{label} {src}", f"SUM({t}[{col} {src}])", "#,##0.00")
                 for col, label in (("Pre", "Premium Pre"), ("Post", "Premium Post"), ("Change", "Change %"))
                 for src in ("BEDCAT", "PowerBI")]
-    measures.append(measure("Difference point", f"IF(MAX({t}[Change Flag]) = 1, SUM({t}[Change PowerBI]))", "#,##0.00"))
+    measures += [measure(f"Differs {src}", f"IF(MAX({t}[Change Flag]) = 1, SUM({t}[Change {src}]))", "#,##0.00")
+                 for src in ("BEDCAT", "PowerBI")]
+    measures += [measure(f"{label} Gap", f"SUM({t}[{col} Diff])", "#,##0.00")
+                 for col, label in (("Pre", "Premium Pre"), ("Post", "Premium Post"), ("Change", "Change %"))]
     measures += [measure(f"{c} Colour", f'IF(MAX({t}[{c} Flag]) = 1, "{RED}")') for c in ("Pre", "Post", "Change")]
     measures.append(measure("Buckets", f"COUNTROWS({t})", "0"))
     measures += [measure(f"{c} Differences", f"SUM({t}[{c} Flag]) + 0", "0") for c in ("Pre", "Post", "Change")]
@@ -123,7 +126,7 @@ def container(name, box, single):
     return {**pos, "config": json.dumps(config), "filters": "[]"}
 
 
-def visual(table, name, kind, title, box, roles, objects=None):
+def visual(table, name, kind, title, box, roles, objects=None, bar=NAVY, text="#FFFFFF"):
     """roles = {role: [(field, is_measure), ...]}"""
     select, projections = [], {}
     for role, fields in roles.items():
@@ -138,7 +141,11 @@ def visual(table, name, kind, title, box, roles, objects=None):
         "prototypeQuery": {"Version": 2, "From": [{"Name": "d", "Entity": table, "Type": 0}],
                            "Select": select},
         "objects": objects or {},
-        "vcObjects": {"title": [{"properties": {"show": lit("true"), "text": lit(f"'{title}'")}}]}})
+        "columnProperties": {f"{table}.{field}": {"displayName": re.sub(r" (BEDCAT|PowerBI)$", "", field.replace(f" ({table})", ""))}
+                             for fields in roles.values() for field, is_measure in fields if is_measure},
+        "vcObjects": {"title": [{"properties": {
+            "show": lit("true"), "text": lit(f"'{title}'"), "alignment": lit("'center'"),
+            "background": colour(bar), "fontColor": colour(text)}}]}})
 
 
 def header(name, text, box):
@@ -149,7 +156,7 @@ def header(name, text, box):
                 "fontSize": "18pt", "fontWeight": "bold", "color": "#FFFFFF"}}],
             "horizontalTextAlignment": "center"}]}}]},
         "vcObjects": {"background": [{"properties": {
-            "show": lit("true"), "color": colour(BLUE), "transparency": lit("0D")}}]}})
+            "show": lit("true"), "color": colour(NAVY), "transparency": lit("0D")}}]}})
 
 
 def build_page(number, sheet, df):
@@ -159,30 +166,40 @@ def build_page(number, sheet, df):
     def series(field, hex_code):
         return {"properties": {"fill": colour(hex_code)}, "selector": {"metadata": f"{sheet}.{m(field)}"}}
 
-    def chart(key, kind, title, box, label, line=False):
-        fields = [(m(f"{label} BEDCAT"), True), (m(f"{label} PowerBI"), True)]
-        points = [series(f"{label} BEDCAT", BLUE), series(f"{label} PowerBI", ORANGE)]
-        objects = {"dataPoint": points,
-                   "valueAxis": [{"properties": {"gridlineShow": lit("true")}}]}
-        if line:
-            fields.append((m("Difference point"), True))
-            points.append(series("Difference point", ALERT))
-            objects["categoryAxis"] = [{"properties": {"gridlineShow": lit("true")}}]
-            objects["lineStyles"] = [{"properties": {"showMarker": lit("true"), "markerSize": lit("6D")}}]
-        return visual(sheet, f"{key}{number}", kind, title, box,
-                      {"Category": [("Bucket", False)], "Y": fields}, objects)
+    def chart(key, title, box, columns, lines, extra=None):
+        fields = columns + lines
+        objects = {"dataPoint": [series(f, c) for f, c in fields],
+                   "legend": [{"properties": {"show": lit("true"), "position": lit("'Top'")}}],
+                   "categoryAxis": [{"properties": {"gridlineShow": lit("true")}}],
+                   "valueAxis": [{"properties": {"gridlineShow": lit("true")}}],
+                   "lineStyles": [{"properties": {"showMarker": lit("true"), "markerSize": lit("5D")}}],
+                   **(extra or {})}
+        roles = {"Category": [("Bucket", False)], "Y": [(m(f), True) for f, _ in columns]}
+        if lines:
+            roles["Y2"] = [(m(f), True) for f, _ in lines]
+        kind = "lineClusteredColumnComboChart" if lines else "clusteredColumnChart"
+        return visual(sheet, f"{key}{number}", kind, title, box, roles, objects)
 
-    visuals = [header(f"head{number}", f"{sheet}: BEDCAT vs PowerBI", (10, 8, 1260, 50))]
-    boxes = [("Buckets", "Buckets compared"), ("Pre Differences", "Premium Pre differences"),
-             ("Post Differences", "Premium Post differences"), ("Change Differences", "Change % differences")]
+    labels = {"labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"),
+                                         "labelDisplayUnits": lit("1D")}}]}
+    visuals = [header(f"head{number}", f"{sheet}: BEDCAT vs PowerBI", (10, 8, 1260, 46))]
+    for i, (field, title) in enumerate((("Bucket", "Bucket"), ("Status", "Status"))):
+        visuals.append(visual(sheet, f"slice{i}_{number}", "slicer", title, (10 + i * 212, 62, 202, 90),
+                              {"Values": [(field, False)]},
+                              {"data": [{"properties": {"mode": lit("'Dropdown'")}}]}, GOLD, NAVY))
+    boxes = [("Buckets", "Buckets compared"), ("Pre Differences", "Pre differences"),
+             ("Post Differences", "Post differences"), ("Change Differences", "Change % differences")]
     for i, (field, title) in enumerate(boxes):
-        visuals.append(visual(sheet, f"box{i}_{number}", "card", title, (10 + i * 318, 66, 306, 110),
-                              {"Values": [(m(field), True)]}))
-    visuals += [
-        chart("pre", "clusteredColumnChart", "Premium Pre", (10, 184, 625, 300), "Premium Pre"),
-        chart("post", "clusteredColumnChart", "Premium Post", (645, 184, 625, 300), "Premium Post"),
-        chart("chg", "lineChart", "Premium Change % (red points differ)", (10, 492, 1260, 300), "Change %", True),
-    ]
+        visuals.append(visual(sheet, f"box{i}_{number}", "card", title, (434 + i * 210, 62, 206, 90),
+                              {"Values": [(m(field), True)]}, None, GOLD, NAVY))
+    for i, src in enumerate(("BEDCAT", "PowerBI")):
+        visuals.append(chart(f"avg{i}", f"Average Premium & Premium Change, {src}", (10 + i * 635, 162, 625, 330),
+                             [(f"Premium Pre {src}", GOLD), (f"Premium Post {src}", NAVY)],
+                             [(f"Change % {src}", TEAL), (f"Differs {src}", ALERT)]))
+    visuals.append(chart("gap", "Premium Difference (PowerBI minus BEDCAT)", (10, 502, 625, 320),
+                         [("Premium Pre Gap", GOLD), ("Premium Post Gap", NAVY)], [], labels))
+    visuals.append(chart("cgap", "Change % Difference (PowerBI minus BEDCAT)", (645, 502, 625, 320),
+                         [("Change % Gap", TEAL)], [], labels))
     shown = [c for c in df.columns if not c.endswith("Flag")]
     highlight = [{
         "properties": {"backColor": {"solid": {"color": {"expr": {"Measure": {
@@ -190,10 +207,10 @@ def build_page(number, sheet, df):
         "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}], "metadata": f"{sheet}.{c}"}}
         for c in shown if c.split()[0] in ("Pre", "Post", "Change")]
     visuals.append(visual(sheet, f"table{number}", "tableEx", "Details (highlighted cells differ)",
-                          (10, 800, 1260, 410), {"Values": [(c, False) for c in shown]},
+                          (10, 832, 1260, 410), {"Values": [(c, False) for c in shown]},
                           {"values": highlight}))
     return {"name": f"page{number}", "displayName": sheet, "displayOption": 2, "width": 1280,
-            "height": 1220, "config": "{}", "filters": "[]", "visualContainers": visuals}
+            "height": 1252, "config": "{}", "filters": "[]", "visualContainers": visuals}
 
 
 def save_history(out, sheet, df):
