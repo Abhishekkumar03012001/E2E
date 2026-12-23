@@ -16,7 +16,7 @@ SHEET_NAME = "UT CovA"                  # new name = new page, same name = repla
 
 COLS = ["Bucket", "Pre", "Post", "Change"]
 PREMIUM_TOL = 0.5    # gaps up to 0.5 are treated as rounding
-CHANGE_TOL = 0.01    # 0.01 is ignored, 0.02 or more is highlighted
+CHANGE_TOL = 0.0     # any gap at 2 decimals, including 0.01, is highlighted
 RED = "#FFC7CE"
 GOLD, NAVY, TEAL, ALERT = "#F2B90F", "#12122B", "#4BC0C8", "#C00000"
 
