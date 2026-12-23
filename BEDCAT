@@ -156,12 +156,16 @@ def charts(table, key, title, y, df, labels):
         return {"properties": {"fill": colour(code)}, "selector": ref(field)}
 
     a, b, c = labels
+    shown = [(a, GOLD), (b, NAVY)] if title == "Premium" else [(a, GOLD)]    # distribution: column C only
+    points = [fill(f"{x} gap", code) for x, code in shown]
+    if len(shown) == 1:                                # a single series needs an unselected colour
+        points.insert(0, {"properties": {"fill": colour(GOLD)}})
     bars = visual(
-        table, f"{key}_bar", "clusteredColumnChart", f"{title}: {a} and {b} difference", (10, y, 630, 272),
+        table, f"{key}_bar", "clusteredColumnChart", f"{title}: {' and '.join(x for x, _ in shown)} difference", (10, y, 630, 272),
         {"Category": bucket,
-         "Y": [(f"{a} gap", True, f"{a} difference"), (f"{b} gap", True, f"{b} difference")],
-         "Tooltips": [(f"{l} {s}", True, f"{l} {s}") for l in (a, b) for s in SRC]},
-        {"dataPoint": [fill(f"{a} gap", GOLD), fill(f"{b} gap", NAVY)], "legend": legend, "valueAxis": grid,
+         "Y": [(f"{x} gap", True, f"{x} difference") for x, _ in shown],
+         "Tooltips": [(f"{l} {s}", True, f"{l} {s}") for l, _ in shown for s in SRC]},
+        {"dataPoint": points, "legend": legend, "valueAxis": grid,
          "labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"),
                                     "labelDisplayUnits": lit("1D"), "fontSize": lit("8D")}}]})
 
