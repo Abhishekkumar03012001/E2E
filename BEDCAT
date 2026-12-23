@@ -1,54 +1,201 @@
-"""Compare the first 4 columns of two CSVs and build a Power BI project (.pbip).
-
-Usage: set the file paths below, then run: python compare_premium.py
-Needs: pip install pandas
-"""
+"""BEDCAT vs PowerBI dashboard from 4 CSVs. Set the values below, then run:  python compare_dashboard.py"""
 import json, re, shutil, sys
 from pathlib import Path
 import pandas as pd
 
 # ===== PUT YOUR FILE PATHS HERE (keep the r before the quotes) =====
-BEDCAT_CSV = r"C:\path\to\bedcat.csv"
-POWERBI_CSV = r"C:\path\to\powerbi.csv"
-OUTPUT_FOLDER = r"powerbi_comparison"   # keep the same to add pages to one report
-SHEET_NAME = "UT CovA"                  # new name = new page, same name = replace
+PREMIUM_BEDCAT_CSV = r"C:\path\to\average_premium_bedcat.csv"
+PREMIUM_POWERBI_CSV = r"C:\path\to\average_premium_powerbi.csv"
+DIST_BEDCAT_CSV = r"C:\path\to\policy_distribution_bedcat.csv"
+DIST_POWERBI_CSV = r"C:\path\to\policy_distribution_powerbi.csv"
+OUTPUT_FOLDER = r"powerbi_dashboard"
+SHEET_NAME = "CovA"      # new name = new page, same name = replace
+SHOW_TABLES = False      # False: tables stay hidden in the report. True: adds a tables page
 # ===================================================================
-
-COLS = ["Bucket", "Pre", "Post", "Change"]
-PREMIUM_TOL = 0.5    # gaps up to 0.5 are treated as rounding
-CHANGE_TOL = 0.0     # any gap at 2 decimals, including 0.01, is highlighted
-RED = "#FFC7CE"
-GOLD, NAVY, TEAL, ALERT = "#F2B90F", "#12122B", "#4BC0C8", "#C00000"
+PREMIUM_TOL = 0.5        # premium gaps up to 0.5 are treated as rounding
+DIST_TOL = 0.0           # distribution: any gap at 2 decimals counts
+CHANGE_TOL = 0.0         # line chart value: any gap at 2 decimals counts
+GOLD, NAVY, ALERT, RED = "#F2B90F", "#12122B", "#C00000", "#FFC7CE"
+SRC = ("BEDCAT", "PowerBI")
 
 
 def load(path):
     df = pd.read_csv(path, usecols=[0, 1, 2, 3], dtype=str, encoding="utf-8-sig")
-    df.columns = COLS
+    labels = [re.sub(r"[\[\]'\"]", "", str(c)).strip() for c in df.columns]
+    df.columns = ["Bucket", "A", "B", "C"]
     df = df.dropna(subset=["Bucket"])
-    has_pct = df["Change"].str.contains("%", na=False).any()
-    for c in COLS[1:]:
+    for c in "ABC":
+        has_pct = df[c].str.contains("%", na=False).any()
         df[c] = pd.to_numeric(df[c].str.replace(r"[%,$'\s]", "", regex=True), errors="coerce")
-    if not has_pct:  # convert fractions (0.05) to percent (5.0)
-        calc = (df["Post"] / df["Pre"] - 1) * 100
-        if (df["Change"] * 100 - calc).abs().median() < (df["Change"] - calc).abs().median():
-            df["Change"] *= 100
-    # "l.>1M" and "l. >1M" must match
+        if not has_pct and df[c].abs().max() <= 1:    # stored as a fraction: 0.05 -> 5
+            df[c] *= 100
     df["Key"] = df["Bucket"].str.replace(r"\s", "", regex=True).str.lower()
     if df["Key"].duplicated().any():
-        sys.exit(f"Duplicate buckets in {path}")
-    return df
+        sys.exit(f"Duplicate buckets in {path}. Each bucket must appear only once.")
+    return df, labels[1:]
 
 
-def compare(a, b):
-    m = a.merge(b, on="Key", how="outer", suffixes=(" 1", " 2"))
-    m["Bucket"] = m["Bucket 1"].fillna(m["Bucket 2"])
-    for c in COLS[1:]:
-        m[f"{c} Diff"] = m[f"{c} 2"] - m[f"{c} 1"]
+def compare(bedcat_path, powerbi_path, bar_tol):
+    (a, labels), (b, _) = load(bedcat_path), load(powerbi_path)
+    if len(set(labels)) < 3:
+        labels = [f"{x} {i}" for i, x in enumerate(labels, 1)]
+    m = a.merge(b, on="Key", how="outer", suffixes=(" BEDCAT", " PowerBI")).sort_values("Key")
+    df = pd.DataFrame({"Bucket": m["Bucket BEDCAT"].fillna(m["Bucket PowerBI"])})
+    for c, tol in zip("ABC", (bar_tol, bar_tol, CHANGE_TOL)):
+        x, y = m[f"{c} BEDCAT"], m[f"{c} PowerBI"]
+        gap = y - x
+        if tol == 0:                                  # compare the values as shown (2 decimals)
+            gap = (y.round(2) - x.round(2)).round(2)
+        df[f"{c} BEDCAT"], df[f"{c} PowerBI"], df[f"{c} Diff"] = x, y, gap
+        df[f"{c} Flag"] = (gap.abs().gt(tol) | gap.isna()).astype(int)
+    flags = df[["A Flag", "B Flag", "C Flag"]]
+    df["Status"] = flags.apply(lambda r: ", ".join(l for l, f in zip(labels, r) if f) or "Match", axis=1)
+    return {"labels": labels, "columns": list(df.columns),
+            "rows": json.loads(df.to_json(orient="values", double_precision=15))}
 
-    cols = ["Bucket"] + [f"{c} {s}" for c in COLS[1:] for s in ("1", "2", "Diff")]
-    out = m.sort_values("Key")[cols].reset_index(drop=True)
-    return out.rename(columns=lambda c: c[:-2] + " BEDCAT" if c.endswith(" 1")
-                      else c[:-2] + " PowerBI" if c.endswith(" 2") else c)
+
+def m_value(v):
+    if v is None or pd.isna(v):
+        return "null"
+    if isinstance(v, str):
+        return '"' + v.replace('"', '""').replace("#", "#(#)") + '"'
+    return repr(float(v))
+
+
+def build_table(table, df, labels):
+    text = {"Bucket", "Status"}
+    types = ", ".join(f'#"{c}" = {"text" if c in text else "number"}' for c in df.columns)
+    rows = ",\n".join("{" + ", ".join(m_value(v) for v in r) + "}" for r in df.itertuples(index=False))
+    source = f"let Source = #table(type table [{types}], {{\n{rows}\n}}) in Source"
+    columns = [{"name": c, "sourceColumn": c, "summarizeBy": "none",
+                "dataType": "string" if c in text else "double",
+                **({} if c in text else {"formatString": "#,##0.00"})} for c in df.columns]
+    t = f"'{table}'"
+    measures = []
+
+    def add(name, expression, fmt="#,##0.00"):
+        measures.append({"name": f"{name} ({table})", "expression": expression, "formatString": fmt})
+
+    for c, label in zip("AB", labels[:2]):
+        add(f"{label} gap", f"SUM({t}[{c} Diff])")
+        for src in SRC:
+            add(f"{label} {src}", f"SUM({t}[{c} {src}])")
+    for src in SRC:
+        add(src, f"ABS(SUM({t}[C {src}]))")
+    add("Differs", f"IF(MAX({t}[C Flag]) = 1, ABS(SUM({t}[C PowerBI])))")
+    add("Difference", f"SUM({t}[C Diff])")
+    for c in "ABC":
+        measures.append({"name": f"{c} colour ({table})",
+                         "expression": f'IF(MAX({t}[{c} Flag]) = 1, "{RED}")'})
+    add("Compared", f"COUNTROWS({t})", "0")
+    add("Differing", f'COUNTROWS(FILTER({t}, {t}[Status] <> "Match")) + 0', "0")
+    return {"name": table, "columns": columns, "measures": measures,
+            "partitions": [{"name": table, "mode": "import", "source": {"type": "m", "expression": source}}]}
+
+
+def lit(value):
+    return {"expr": {"Literal": {"Value": value}}}
+
+
+def quoted(text):
+    return lit("'" + text.replace("'", "''") + "'")
+
+
+def colour(code):
+    return {"solid": {"color": quoted(code)}}
+
+
+def container(name, box, single):
+    pos = dict(zip(("x", "y", "width", "height"), box), z=0)
+    config = {"name": name, "layouts": [{"id": 0, "position": pos}], "singleVisual": single}
+    return {**pos, "config": json.dumps(config), "filters": "[]"}
+
+
+def visual(table, name, kind, title, box, roles, objects=None, bar=NAVY, font="#FFFFFF", hidden=False):
+    """roles = {role: [(field, is_measure, shown_name), ...]}"""
+    select, projections, names = [], {}, {}
+    for role, fields in roles.items():
+        projections[role] = []
+        for field, is_measure, shown in fields:
+            prop = f"{field} ({table})" if is_measure else field
+            ref = f"{table}.{prop}"
+            projections[role].append({"queryRef": ref})
+            names[ref] = {"displayName": shown}
+            select.append({"Measure" if is_measure else "Column": {
+                "Expression": {"SourceRef": {"Source": "d"}}, "Property": prop}, "Name": ref})
+    single = {"visualType": kind, "projections": projections, "columnProperties": names,
+              "prototypeQuery": {"Version": 2, "From": [{"Name": "d", "Entity": table, "Type": 0}],
+                                 "Select": select},
+              "objects": objects or {},
+              "vcObjects": {"title": [{"properties": {
+                  "show": lit("true"), "text": quoted(title), "alignment": quoted("center"),
+                  "background": colour(bar), "fontColor": colour(font)}}]}}
+    if hidden:
+        single["display"] = {"mode": "hidden"}
+    return container(name, box, single)
+
+
+def charts(table, key, title, y, df, labels):
+    """Left: the two differences side by side. Right: one line per source."""
+    on = [{"properties": {"show": lit("true")}}]
+    grid = [{"properties": {"gridlineShow": lit("true")}}]
+    legend = [{"properties": {"show": lit("true"), "position": quoted("Top")}}]
+    bucket = [("Bucket", False, "Bucket")]
+
+    def ref(field):
+        return {"metadata": f"{table}.{field} ({table})"}
+
+    def fill(field, code):
+        return {"properties": {"fill": colour(code)}, "selector": ref(field)}
+
+    a, b, c = labels
+    bars = visual(
+        table, f"{key}_bar", "clusteredColumnChart", f"{title}: {a} and {b} difference", (10, y, 630, 293),
+        {"Category": bucket,
+         "Y": [(f"{a} gap", True, f"{a} difference"), (f"{b} gap", True, f"{b} difference")],
+         "Tooltips": [(f"{l} {s}", True, f"{l} {s}") for l in (a, b) for s in SRC]},
+        {"dataPoint": [fill(f"{a} gap", GOLD), fill(f"{b} gap", NAVY)], "legend": legend, "valueAxis": grid,
+         "labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"),
+                                    "labelDisplayUnits": lit("1D"), "fontSize": lit("8D")}}]})
+
+    down = df.loc[(df["C BEDCAT"] < 0) | (df["C PowerBI"] < 0), "Bucket"]
+    note = "; decrease: " + ", ".join(str(x).split(".", 1)[-1].strip() for x in down) if len(down) else ""
+    series = (("BEDCAT", GOLD, "4L", "solid", "4D"), ("PowerBI", NAVY, "2L", "dashed", "3D"),
+              ("Differs", ALERT, "0L", "solid", "9D"))
+    line = visual(
+        table, f"{key}_line", "lineChart", f"{c} (red = differs{note})", (648, y, 622, 293),
+        {"Category": bucket, "Y": [(s[0], True, s[0]) for s in series],
+         "Tooltips": [("Difference", True, "Difference")]},
+        {"dataPoint": [fill(s[0], s[1]) for s in series], "legend": legend,
+         "valueAxis": grid, "categoryAxis": grid,
+         "lineStyles": [{"properties": {"showMarker": lit("true")}}] + [
+             {"properties": {"strokeWidth": lit(w), "lineStyle": quoted(style), "markerSize": lit(size)},
+              "selector": ref(n)} for n, _, w, style, size in series],
+         "labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"), "fontSize": lit("8D")}},
+                    {"properties": {"labelPosition": quoted("Above"), "color": colour("#8A6500")},
+                     "selector": ref("BEDCAT")},
+                    {"properties": {"labelPosition": quoted("Under"), "color": colour(NAVY)},
+                     "selector": ref("PowerBI")},
+                    {"properties": {"showSeries": lit("false")}, "selector": ref("Differs")}]})
+    return [bars, line]
+
+
+def detail_table(table, name, title, box, df, labels, hidden):
+    real = dict(zip("ABC", labels))
+    shown = [c for c in df.columns if not c.endswith("Flag")]
+    fields = [(c, False, f"{real[c[0]]} {c[2:]}" if c[:2] in ("A ", "B ", "C ") else c) for c in shown]
+    highlight = [{"properties": {"backColor": {"solid": {"color": {"expr": {"Measure": {
+        "Expression": {"SourceRef": {"Entity": table}}, "Property": f"{c[0]} colour ({table})"}}}}}},
+        "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}], "metadata": f"{table}.{c}"}}
+        for c in shown if c[:2] in ("A ", "B ", "C ")]
+    return visual(table, name, "tableEx", title, box, {"Values": fields},
+                  {"values": highlight, "grid": [{"properties": {"textSize": lit("8D")}}],
+                   "total": [{"properties": {"totals": lit("false")}}]}, hidden=hidden)
+
+
+def page(number, title, visuals):
+    return {"name": f"page{number}", "displayName": title, "displayOption": 1, "width": 1280,
+            "height": 720, "config": "{}", "filters": "[]", "visualContainers": visuals}
 
 
 def write_json(path, obj):
@@ -56,246 +203,76 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
 
 
-def m_value(v):
-    if pd.isna(v):
-        return "null"
-    if isinstance(v, str):
-        return '"' + v.replace('"', '""').replace("#", "#(#)") + '"'
-    return repr(float(v))
-
-
-def add_flags(df):
-    """1 = highlight. Change % is compared at 2 decimals."""
-    df = df.copy()
-    one_side = df["Pre BEDCAT"].isna() | df["Pre PowerBI"].isna()
-    for c in ("Pre", "Post"):
-        bad = df[f"{c} Diff"].abs().gt(PREMIUM_TOL) | df[f"{c} BEDCAT"].isna() | df[f"{c} PowerBI"].isna()
-        df[f"{c} Flag"] = bad.astype(int)
-    gap = (df["Change PowerBI"].round(2) - df["Change BEDCAT"].round(2)).round(2)
-    df["Change Diff"] = gap
-    df["Change Flag"] = (gap.abs().gt(CHANGE_TOL) | gap.isna() | one_side).astype(int)
-    names = {"Pre": "Pre", "Post": "Post", "Change": "Change %"}
-    df["Status"] = df.apply(lambda r: ", ".join(v for k, v in names.items() if r[f"{k} Flag"]) or "Match", axis=1)
-    return df
-
-
-def build_table(sheet, df):
-    text = {"Bucket", "Status"}
-    types = ", ".join(f'#"{c}" = {"text" if c in text else "number"}' for c in df.columns)
-    rows = ",\n".join("{" + ", ".join(m_value(v) for v in r) + "}"
-                      for r in df.itertuples(index=False))
-    columns = [{"name": c, "sourceColumn": c, "summarizeBy": "none",
-                "dataType": "string" if c in text else "double",
-                **({} if c in text else {"formatString": "#,##0.00"})} for c in df.columns]
-
-    def measure(name, expression, fmt=None):
-        item = {"name": f"{name} ({sheet})", "expression": expression}
-        if fmt:
-            item["formatString"] = fmt
-        return item
-
-    t = f"'{sheet}'"
-    measures = [measure(f"{label} {src}", f"SUM({t}[{col} {src}])", r'0.00\%' if col == "Change" else "#,##0.00")
-                for col, label in (("Pre", "Premium Pre"), ("Post", "Premium Post"), ("Change", "Change %"))
-                for src in ("BEDCAT", "PowerBI")]
-    measures += [measure(f"Differs {src}", f"IF(MAX({t}[Change Flag]) = 1, SUM({t}[Change {src}]))", "#,##0.00")
-                 for src in ("BEDCAT", "PowerBI")]
-    # positive versions for the change % chart (the table keeps the real sign)
-    measures += [measure(f"{name} size", f"ABS([{name} ({sheet})])", r'0.00\%')
-                 for name in ("Change % BEDCAT", "Change % PowerBI", "Differs PowerBI")]
-    measures += [measure(f"{label} Gap", f"SUM({t}[{col} Diff])", "#,##0.00")
-                 for col, label in (("Pre", "Premium Pre"), ("Post", "Premium Post"), ("Change", "Change %"))]
-    measures += [measure(f"{c} Colour", f'IF(MAX({t}[{c} Flag]) = 1, "{RED}")') for c in ("Pre", "Post", "Change")]
-    measures.append(measure("Buckets", f"COUNTROWS({t})", "0"))
-    measures += [measure(f"{c} Differences", f"SUM({t}[{c} Flag]) + 0", "0") for c in ("Pre", "Post", "Change")]
-    source = f"let Source = #table(type table [{types}], {{\n{rows}\n}}) in Source"
-    return {"name": sheet, "columns": columns, "measures": measures,
-            "partitions": [{"name": sheet, "mode": "import",
-                            "source": {"type": "m", "expression": source}}]}
-
-
-def lit(value):
-    return {"expr": {"Literal": {"Value": value}}}
-
-
-def colour(hex_code):
-    return {"solid": {"color": lit(f"'{hex_code}'")}}
-
-
-def container(name, box, single):
-    x, y, w, h = box
-    pos = {"x": x, "y": y, "z": 0, "width": w, "height": h}
-    config = {"name": name, "layouts": [{"id": 0, "position": pos}], "singleVisual": single}
-    return {**pos, "config": json.dumps(config), "filters": "[]"}
-
-
-def visual(table, name, kind, title, box, roles, objects=None, bar=NAVY, text="#FFFFFF"):
-    """roles = {role: [(field, is_measure), ...]}"""
-    select, projections = [], {}
-    for role, fields in roles.items():
-        projections[role] = []
-        for field, is_measure in fields:
-            ref = f"{table}.{field}"
-            projections[role].append({"queryRef": ref})
-            select.append({"Measure" if is_measure else "Column": {
-                "Expression": {"SourceRef": {"Source": "d"}}, "Property": field}, "Name": ref})
-    return container(name, box, {
-        "visualType": kind, "projections": projections,
-        "prototypeQuery": {"Version": 2, "From": [{"Name": "d", "Entity": table, "Type": 0}],
-                           "Select": select},
-        "objects": objects or {},
-        "columnProperties": {f"{table}.{field}": {"displayName": field.replace(f" ({table})", "")}
-                             for fields in roles.values() for field, is_measure in fields if is_measure},
-        "vcObjects": {"title": [{"properties": {
-            "show": lit("true"), "text": lit(f"'{title}'"), "alignment": lit("'center'"),
-            "background": colour(bar), "fontColor": colour(text)}}]}})
-
-
-def header(name, text, box):
-    return container(name, box, {
-        "visualType": "textbox",
-        "objects": {"general": [{"properties": {"paragraphs": [{
-            "textRuns": [{"value": text, "textStyle": {
-                "fontSize": "18pt", "fontWeight": "bold", "color": "#FFFFFF"}}],
-            "horizontalTextAlignment": "center"}]}}]},
-        "vcObjects": {"background": [{"properties": {
-            "show": lit("true"), "color": colour(NAVY), "transparency": lit("0D")}}]}})
-
-
-def build_page(number, sheet, df):
-    def m(field):
-        return f"{field} ({sheet})"
-
-    def series(field, hex_code):
-        return {"properties": {"fill": colour(hex_code)}, "selector": {"metadata": f"{sheet}.{m(field)}"}}
-
-    def chart(key, title, box, columns, lines, extra=None, tooltips=()):
-        fields = columns + lines
-        objects = {"dataPoint": [series(f, c) for f, c in fields],
-                   "legend": [{"properties": {"show": lit("true"), "position": lit("'Top'")}}],
-                   "categoryAxis": [{"properties": {"gridlineShow": lit("true")}}],
-                   "valueAxis": [{"properties": {"gridlineShow": lit("true")}}],
-                   "lineStyles": [{"properties": {"showMarker": lit("true"), "markerSize": lit("5D")}}],
-                   **(extra or {})}
-        if len(fields) == 1:
-            objects["dataPoint"].insert(0, {"properties": {"fill": colour(fields[0][1])}})
-        roles = {"Category": [("Bucket", False)], "Y": [(m(f), True) for f, _ in columns]}
-        if lines:
-            roles["Y2"] = [(m(f), True) for f, _ in lines]
-        if tooltips:
-            roles["Tooltips"] = [(m(f), True) for f in tooltips]
-        kind = "lineClusteredColumnComboChart" if lines else "clusteredColumnChart"
-        return visual(sheet, f"{key}{number}", kind, title, box, roles, objects)
-
-    labels = {"labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"),
-                                         "labelDisplayUnits": lit("1D"), "fontSize": lit("8D")}}]}
-    visuals = [header(f"head{number}", f"{sheet}: BEDCAT vs PowerBI", (10, 4, 1260, 40))]
-    card = {"categoryLabels": [{"properties": {"show": lit("false")}}],
-            "labels": [{"properties": {"fontSize": lit("18D")}}]}
-    boxes = [("Buckets", "Buckets compared"), ("Pre Differences", "Pre differences"),
-             ("Post Differences", "Post differences"), ("Change Differences", "Change % differences")]
-    for i, (field, title) in enumerate(boxes):
-        visuals.append(visual(sheet, f"box{i}_{number}", "card", title, (10 + i * 317, 48, 309, 68),
-                              {"Values": [(m(field), True)]}, card, GOLD, NAVY))
-
-    # Charts 1 and 2: Pre vs Pre and Post vs Post, plotting only the gap (hover shows both values)
-    for i, (label, hex_code) in enumerate((("Premium Pre", GOLD), ("Premium Post", NAVY))):
-        visuals.append(chart(f"gap{i}", f"{label} Difference", (10 + i * 366, 122, 360, 256),
-                             [(f"{label} Gap", hex_code)], [], labels,
-                             [f"{label} BEDCAT", f"{label} PowerBI"]))
-
-    # Chart 3: one line per source with its % on each point; red marks the buckets that differ
-    def ref(field):
-        return {"metadata": f"{sheet}.{m(field)}"}
-
-    series_list = (("Change % BEDCAT size", GOLD), ("Change % PowerBI size", NAVY), ("Differs PowerBI size", ALERT))
-    down = df.loc[(df["Change BEDCAT"] < 0) | (df["Change PowerBI"] < 0), "Bucket"]
-    note = "; decrease: " + ", ".join(b.split(".", 1)[-1].strip() for b in down) if len(down) else ""
-    objects = {
-        "dataPoint": [series(f, c) for f, c in series_list],
-        "legend": [{"properties": {"show": lit("true"), "position": lit("'Top'")}}],
-        "valueAxis": [{"properties": {"gridlineShow": lit("true")}}],
-        "categoryAxis": [{"properties": {"gridlineShow": lit("true")}}],
-        "lineStyles": [{"properties": {"showMarker": lit("true")}}] + [
-            {"properties": {"strokeWidth": lit(width), "lineStyle": lit(style), "markerSize": lit(size)},
-             "selector": ref(field)}
-            for (field, _), width, style, size in zip(series_list, ("4L", "2L", "0L"),
-                                                     ("'solid'", "'dashed'", "'solid'"), ("4D", "3D", "9D"))],
-        "labels": [{"properties": {"show": lit("true"), "labelPrecision": lit("2L"), "fontSize": lit("8D")}}] + [
-            {"properties": {"labelPosition": lit("'Above'"), "color": colour("#8A6500")},
-             "selector": ref("Change % BEDCAT size")},
-            {"properties": {"labelPosition": lit("'Under'"), "color": colour(NAVY)},
-             "selector": ref("Change % PowerBI size")},
-            {"properties": {"showSeries": lit("false")}, "selector": ref("Differs PowerBI size")}]}
-    visuals.append(visual(sheet, f"chg{number}", "lineChart", f"Change % size (red = differs{note})".replace("'", ""),
-                          (742, 122, 528, 256),
-                          {"Category": [("Bucket", False)], "Y": [(m(f), True) for f, _ in series_list],
-                           "Tooltips": [(m("Change % Gap"), True)]}, objects))
-    shown = [c for c in df.columns if not c.endswith("Flag")]
-    highlight = [{
-        "properties": {"backColor": {"solid": {"color": {"expr": {"Measure": {
-            "Expression": {"SourceRef": {"Entity": sheet}}, "Property": m(f"{c.split()[0]} Colour")}}}}}},
-        "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}], "metadata": f"{sheet}.{c}"}}
-        for c in shown if c.split()[0] in ("Pre", "Post", "Change")]
-    visuals.append(visual(sheet, f"table{number}", "tableEx", "Details (highlighted cells differ)",
-                          (10, 384, 1260, 332), {"Values": [(c, False) for c in shown]},
-                          {"values": highlight,
-                           "grid": [{"properties": {"textSize": lit("9D"), "rowPadding": lit("1D")}}],
-                           "columnHeaders": [{"properties": {"autoSizeColumnWidth": lit("false")}}],
-                           "columnWidth": [{"properties": {"value": lit("112D")},
-                                            "selector": {"metadata": f"{sheet}.{c}"}} for c in shown],
-                           "total": [{"properties": {"totals": lit("false")}}]}))
-    return {"name": f"page{number}", "displayName": sheet, "displayOption": 1, "width": 1280,
-            "height": 720, "config": "{}", "filters": "[]", "visualContainers": visuals}
-
-
-def save_history(out, sheet, df):
-    """Keep every sheet's data so the whole report can be rebuilt on each run."""
-    path = out / "sheets.json"
-    sheets = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    new = {"name": sheet, "columns": list(df.columns),
-           "rows": json.loads(df.to_json(orient="values", double_precision=15))}
-    names = [x["name"].lower() for x in sheets]
-    if sheet.lower() in names:
-        sheets[names.index(sheet.lower())] = new
-    else:
-        sheets.append(new)
-    write_json(path, sheets)
-    return [(x["name"], add_flags(pd.DataFrame(x["rows"], columns=x["columns"]))) for x in sheets]
-
-
 def main():
-    out = Path(OUTPUT_FOLDER)
     sheet = SHEET_NAME.strip()
-    if not re.fullmatch(r"[A-Za-z0-9 _-]{1,50}", sheet):
-        sys.exit("SHEET_NAME: use 1-50 letters, numbers, spaces, - or _")
-    df = compare(load(BEDCAT_CSV), load(POWERBI_CSV))
-    out.mkdir(parents=True, exist_ok=True)
-    sheets = save_history(out, sheet, df)
-    df = add_flags(df)
-    df.to_csv(out / f"{sheet}_result.csv", index=False)
+    if not re.fullmatch(r"[A-Za-z0-9 _-]{1,40}", sheet):
+        sys.exit("SHEET_NAME: use 1-40 letters, numbers, spaces, - or _")
+    out = Path(OUTPUT_FOLDER)
+    new = {"name": sheet,
+           "Premium": compare(PREMIUM_BEDCAT_CSV, PREMIUM_POWERBI_CSV, PREMIUM_TOL),
+           "Distribution": compare(DIST_BEDCAT_CSV, DIST_POWERBI_CSV, DIST_TOL)}
 
-    name = "PremiumComparison"
+    history = out / "dashboards.json"
+    saved = json.loads(history.read_text(encoding="utf-8")) if history.exists() else []
+    saved_names = [s["name"].lower() for s in saved]
+    if sheet.lower() in saved_names:
+        saved[saved_names.index(sheet.lower())] = new
+    else:
+        saved.append(new)
+    write_json(history, saved)
+
+    tables, pages = [], []
+    for item in saved:
+        name, visuals, details = item["name"], [], []
+        visuals.append(container(f"head{len(pages)}", (10, 4, 1260, 40), {
+            "visualType": "textbox",
+            "objects": {"general": [{"properties": {"paragraphs": [{
+                "textRuns": [{"value": f"{name}: BEDCAT vs PowerBI", "textStyle": {
+                    "fontSize": "18pt", "fontWeight": "bold", "color": "#FFFFFF"}}],
+                "horizontalTextAlignment": "center"}]}}]},
+            "vcObjects": {"background": [{"properties": {
+                "show": lit("true"), "color": colour(NAVY), "transparency": lit("0D")}}]}}))
+        card = {"categoryLabels": [{"properties": {"show": lit("false")}}],
+                "labels": [{"properties": {"fontSize": lit("18D")}}]}
+        for i, kind in enumerate(("Premium", "Distribution")):
+            data = item[kind]
+            df = pd.DataFrame(data["rows"], columns=data["columns"])
+            table, labels = f"{name} {kind}", data["labels"]
+            tables.append(build_table(table, df, labels))
+            key = f"p{len(pages)}_{i}"
+            for j, (field, text) in enumerate((("Compared", "buckets compared"), ("Differing", "buckets differing"))):
+                visuals.append(visual(table, f"{key}_card{j}", "card", f"{kind} {text}",
+                                      (10 + (i * 2 + j) * 317, 48, 309, 68),
+                                      {"Values": [(field, True, text)]}, card, GOLD, NAVY))
+            visuals += charts(table, key, kind, 122 + i * 301, df, labels)
+            details.append(detail_table(table, f"{key}_table", f"{kind} details", (10, 122 + i * 301, 1260, 293),
+                                        df, labels, hidden=not SHOW_TABLES))
+        if SHOW_TABLES:
+            pages.append(page(len(pages) + 1, name, visuals))
+            pages.append(page(len(pages) + 1, f"{name} tables", details))
+        else:
+            pages.append(page(len(pages) + 1, name, visuals + details))
+
+    project = "PremiumDashboard"
+    report, model = out / f"{project}.Report", out / f"{project}.SemanticModel"
     # remove what Power BI Desktop saved earlier, so it cannot override the new files
-    for old in (f"{name}.Report/definition", f"{name}.SemanticModel/definition",
-                f"{name}.SemanticModel/.pbi"):
-        shutil.rmtree(out / old, ignore_errors=True)
-    write_json(out / f"{name}.pbip", {"version": "1.0",
-               "artifacts": [{"report": {"path": f"{name}.Report"}}],
-               "settings": {"enableAutoRecovery": True}})
-    write_json(out / f"{name}.Report" / "definition.pbir", {"version": "4.0",
-               "datasetReference": {"byPath": {"path": f"../{name}.SemanticModel"}}})
-    write_json(out / f"{name}.Report" / "report.json", {
-        "config": json.dumps({"version": "5.43", "themeCollection": {}}), "layoutOptimization": 0,
-        "sections": [build_page(i, n, d) for i, (n, d) in enumerate(sheets, 1)]})
-    write_json(out / f"{name}.SemanticModel" / "definition.pbism", {"version": "1.0", "settings": {}})
-    write_json(out / f"{name}.SemanticModel" / "model.bim", {"compatibilityLevel": 1550, "model": {
-        "culture": "en-US", "defaultPowerBIDataSourceVersion": "powerBI_V3",
-        "tables": [build_table(n, d) for n, d in sheets]}})
-    print(f"Pages in report: {', '.join(n for n, _ in sheets)}")
+    for old in (report / "definition", model / "definition", model / ".pbi"):
+        shutil.rmtree(old, ignore_errors=True)
+    write_json(out / f"{project}.pbip", {"version": "1.0", "artifacts": [{"report": {"path": report.name}}],
+                                         "settings": {"enableAutoRecovery": True}})
+    write_json(report / "definition.pbir", {"version": "4.0",
+               "datasetReference": {"byPath": {"path": f"../{model.name}"}}})
+    write_json(report / "report.json", {"config": json.dumps({"version": "5.43", "themeCollection": {}}),
+                                        "layoutOptimization": 0, "sections": pages})
+    write_json(model / "definition.pbism", {"version": "1.0", "settings": {}})
+    write_json(model / "model.bim", {"compatibilityLevel": 1550, "model": {
+        "culture": "en-US", "defaultPowerBIDataSourceVersion": "powerBI_V3", "tables": tables}})
 
-    print(df[["Bucket", "Pre Diff", "Post Diff", "Change Diff", "Status"]].to_string(index=False))
-    print(f"\nOpen {(out / (name + '.pbip')).resolve()} in Power BI Desktop, then click Refresh.")
+    for kind in ("Premium", "Distribution"):
+        result = pd.DataFrame(new[kind]["rows"], columns=new[kind]["columns"])
+        result.to_csv(out / f"{sheet}_{kind}_result.csv", index=False)
+        print(f"{kind} columns compared: {new[kind]['labels']}; differing rows: {(result['Status'] != 'Match').sum()}")
+    print(f"Open {(out / (project + '.pbip')).resolve()} in Power BI Desktop, then click Refresh.")
 
 
 if __name__ == "__main__":
