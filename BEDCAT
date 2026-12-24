@@ -201,7 +201,7 @@ def build_table(table, df, labels):
                    f"IF(MAX({t}[{col('C Flag')}]) = 1, ABS(SUM({t}[{col('C PowerBI')}]))))")
     for c in "ABC":
         measures.append({"name": f"{c} colour ({table})",
-                         "expression": f'IF(MAX({t}[Grouped Flag]) = 1, "{AMBER}", IF({only}, "{RED}", IF(MAX({t}[{col(c + ' Flag')}]) = 1, "{RED}")))'})
+                         "expression": f'IF(MAX({t}[Grouped Flag]) = 1, "{AMBER}", IF({only}, "{RED}", IF(MAX({t}[{col(c + " Flag")}]) = 1, "{RED}")))'})
     measures.append({"name": f"Row colour ({table})", "expression": f'IF(MAX({t}[Grouped Flag]) = 1, "{AMBER}", IF({only}, "{RED}"))'})
     add("Compared", f"COUNTROWS({t})", "0")
     add("Differing", f'COUNTROWS(FILTER({t}, {t}[Status] <> "Match")) + 0', "0")
