@@ -13,6 +13,11 @@ SHEET_NAME = "CovA"      # new name = new page, same name = replace
 SHOW_TABLES = False      # False: tables stay hidden. True: adds a separate tables page
 DIST_LINE = "D"          # distribution line chart shows column "C" or "D"
 # ===================================================================
+# Your own calculations: (table name, measure name, DAX). They are re-added on every run.
+MY_MEASURES = [
+    # ("CovA Premium BEDCAT data", "My total binds", "SUM('CovA Premium BEDCAT data'[Binds])"),
+]
+AMBER = "#FFD966"        # table colour for buckets compared with a combined bucket such as 80+
 PREMIUM_TOL = 0.5        # premium gaps up to 0.5 are treated as rounding
 DIST_TOL = 0.0           # distribution: any gap at 2 decimals counts
 CHANGE_TOL = 0.0         # line chart value: any gap at 2 decimals counts
@@ -40,6 +45,59 @@ def load(path, columns):
     return df, labels[1:]
 
 
+def load_full(path):
+    """Every column and row of the CSV, with numbers stored as numbers."""
+    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig").dropna(axis=1, how="all").dropna(how="all")
+    names = []
+    for i, c in enumerate(df.columns, 1):
+        name = re.sub(r"[\[\]'\".]", "", str(c)).strip()
+        name = f"Column {i}" if not name or name.startswith("Unnamed") else name
+        while name.lower() in [n.lower() for n in names]:
+            name += f" {i}"
+        names.append(name)
+    df.columns = names
+    for c in names[1:]:
+        number = pd.to_numeric(df[c].str.replace(r"[%,$'\s]", "", regex=True), errors="coerce")
+        if number.notna().sum() == df[c].notna().sum():
+            df[c] = number
+    return {"columns": names, "rows": json.loads(df.to_json(orient="values", double_precision=15))}
+
+
+def bounds(bucket):
+    """'m. 80-89' -> (80, 89), '>80+' -> (80, inf), '<=125K' -> (-inf, 125000)."""
+    text = re.sub(r"^\s*[a-z]\s*\.", "", str(bucket).lower()).replace(" ", "").replace(",", "")
+    found = re.findall(r"(\d+(?:\.\d+)?)([km]?)", text)
+    if not found:
+        return None
+    unit = {"k": 1e3, "m": 1e6, "": 1}
+    last = found[-1][1]
+    values = [float(n) * unit[u or last] for n, u in found]
+    if text.startswith("<"):
+        return (float("-inf"), values[0])
+    if text.startswith(">") or text.endswith("+"):
+        return (values[0], float("inf"))
+    return (values[0], values[-1])
+
+
+def group_buckets(m):
+    """If one file has 80+ and the other 80-89, 90-99, 100+, give each small bucket the 80+ value."""
+    m = m.copy()
+    m["Grouped"] = None
+    used = []
+    for wide, small in (("PowerBI", "BEDCAT"), ("BEDCAT", "PowerBI")):
+        wide_only = m.index[m[f"Bucket {small}"].isna() & m[f"Bucket {wide}"].notna()]
+        for w in wide_only:
+            outer = bounds(m.at[w, f"Bucket {wide}"])
+            for i in m.index[m[f"Bucket {wide}"].isna() & m[f"Bucket {small}"].notna()]:
+                inner = bounds(m.at[i, f"Bucket {small}"])
+                if outer and inner and outer[0] <= inner[0] and inner[1] <= outer[1]:
+                    for col in (f"Bucket {wide}", f"A {wide}", f"B {wide}", f"C {wide}"):
+                        m.at[i, col] = m.at[w, col]
+                    m.at[i, "Grouped"] = str(m.at[w, f"Bucket {wide}"]).split(".", 1)[-1].strip()
+                    used.append(w)
+    return m.drop(index=list(set(used)))
+
+
 def compare(bedcat_path, powerbi_path, bar_tol, columns):
     (a, labels), (b, _) = load(bedcat_path, columns), load(powerbi_path, columns)
     if labels[0] == labels[1]:                         # two columns with the same heading
@@ -47,6 +105,7 @@ def compare(bedcat_path, powerbi_path, bar_tol, columns):
         labels[0], labels[1] = f"{labels[0]} 1", f"{labels[1]} 2"
         labels[2] = labels[1] if line == labels[1][:-2] and DIST_LINE.upper() == "D" else line
     m = a.merge(b, on="Key", how="outer", suffixes=(" BEDCAT", " PowerBI")).sort_values("Key")
+    m = group_buckets(m.reset_index(drop=True))
     df = pd.DataFrame({"Bucket": m["Bucket BEDCAT"].fillna(m["Bucket PowerBI"])})
     for c, tol in zip("ABC", (bar_tol, bar_tol, CHANGE_TOL)):
         x, y = m[f"{c} BEDCAT"], m[f"{c} PowerBI"]
@@ -61,6 +120,11 @@ def compare(bedcat_path, powerbi_path, bar_tol, columns):
         df.loc[only, "Status"] = f"Bucket mismatch: only in {src}"
         df.loc[only, "Bucket"] = df.loc[only, "Bucket"] + f" ({src} only)"
     df["Only Flag"] = (m["Bucket BEDCAT"].isna() | m["Bucket PowerBI"].isna()).astype(int)
+    grouped = m["Grouped"].notna()
+    df.loc[grouped, "Status"] = "Grouped: compared with " + m.loc[grouped, "Grouped"] + " value"
+    df.loc[grouped, "Bucket"] = df.loc[grouped, "Bucket"] + " (vs " + m.loc[grouped, "Grouped"] + ")"
+    df["Grouped Flag"] = grouped.astype(int)
+    df.loc[grouped, "Only Flag"] = 1                   # highlighted in the charts like a mismatch
     return {"labels": labels, "columns": list(df.columns),
             "rows": json.loads(df.to_json(orient="values", double_precision=15))}
 
@@ -73,8 +137,41 @@ def m_value(v):
     return repr(float(v))
 
 
+def friendly(column, labels):
+    """'A Diff' -> 'Avg premium pre Diff'."""
+    if column[:2] not in ("A ", "B ", "C "):
+        return column
+    i = "ABC".index(column[0])
+    name = "Line value" if i == 2 and labels[2] in labels[:2] else labels[i]
+    return f"{name} {column[2:]}"
+
+
+def build_raw(table, data):
+    df = pd.DataFrame(data["rows"], columns=data["columns"])
+    numeric = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    types = ", ".join(f'#"{c}" = {"number" if c in numeric else "text"}' for c in df.columns)
+    rows = ",\n".join("{" + ", ".join(m_value(v) for v in r) + "}" for r in df.itertuples(index=False))
+    source = f"let Source = #table(type table [{types}], {{\n{rows}\n}}) in Source"
+    columns = [{"name": c, "sourceColumn": c, "summarizeBy": "none",
+                "dataType": "double" if c in numeric else "string"} for c in df.columns]
+    t = f"'{table}'"
+    lower = {c.lower(): c for c in numeric}
+    measures = [{"name": f"Rows ({table})", "expression": f"COUNTROWS({t})"}]
+    for key in ("binds", "premium pre", "premium post"):
+        if key in lower:
+            measures.append({"name": f"Total {lower[key]} ({table})", "expression": f"SUM({t}[{lower[key]}])"})
+    for key in ("premium pre", "premium post"):
+        if key in lower and "binds" in lower:
+            measures.append({"name": f"Weighted avg {key} ({table})", "formatString": "#,##0.00",
+                             "expression": f"DIVIDE(SUM({t}[{lower[key]}]), SUM({t}[{lower['binds']}]))"})
+    return {"name": table, "columns": columns, "measures": measures,
+            "partitions": [{"name": table, "mode": "import", "source": {"type": "m", "expression": source}}]}
+
+
 def build_table(table, df, labels):
     text = {"Bucket", "Status"}
+    df = df.rename(columns=lambda c: friendly(c, labels))
+    col = lambda c: friendly(c, labels)
     types = ", ".join(f'#"{c}" = {"text" if c in text else "number"}' for c in df.columns)
     rows = ",\n".join("{" + ", ".join(m_value(v) for v in r) + "}" for r in df.itertuples(index=False))
     source = f"let Source = #table(type table [{types}], {{\n{rows}\n}}) in Source"
@@ -88,24 +185,24 @@ def build_table(table, df, labels):
         measures.append({"name": f"{name} ({table})", "expression": expression, "formatString": fmt})
 
     for c, label in zip("AB", labels[:2]):
-        add(f"{label} gap", f"SUM({t}[{c} Diff])")
+        add(f"{label} gap", f"IF(MAX({t}[Only Flag]) = 0, SUM({t}[{col(c + ' Diff')}]))")
         for src in SRC:
-            add(f"{label} {src}", f"SUM({t}[{c} {src}])")
+            add(f"{label} {src}", f"SUM({t}[{col(c + ' ' + src)}])")
     for src in SRC:
-        add(src, f"ABS(SUM({t}[C {src}]))")
-    add("Difference", f"SUM({t}[C Diff])")
+        add(src, f"ABS(SUM({t}[{col('C ' + src)}]))")
+    add("Difference", f"SUM({t}[{col('C Diff')}])")
     only = f"MAX({t}[Only Flag]) = 1"
-    height = df[["A Diff", "B Diff"]].abs().max().max()         # marker height for mismatch bars
+    height = df.loc[df["Only Flag"] == 0, [col("A Diff"), col("B Diff")]].abs().max().max()         # marker height for mismatch bars
     height = float(height) if height > 0 else 1.0
     for label in labels[:2]:
         if f"{label} mismatch ({table})" not in [x["name"] for x in measures]:
             add(f"{label} mismatch", f"IF({only}, {height!r})")
-    add("Differs", f"IF({only}, ABS(COALESCE(SUM({t}[C BEDCAT]), SUM({t}[C PowerBI]))), "
-                   f"IF(MAX({t}[C Flag]) = 1, ABS(SUM({t}[C PowerBI]))))")
+    add("Differs", f"IF({only}, ABS(COALESCE(SUM({t}[{col('C BEDCAT')}]), SUM({t}[{col('C PowerBI')}]))), "
+                   f"IF(MAX({t}[{col('C Flag')}]) = 1, ABS(SUM({t}[{col('C PowerBI')}]))))")
     for c in "ABC":
         measures.append({"name": f"{c} colour ({table})",
-                         "expression": f'IF({only}, "{RED}", IF(MAX({t}[{c} Flag]) = 1, "{RED}"))'})
-    measures.append({"name": f"Row colour ({table})", "expression": f'IF({only}, "{RED}")'})
+                         "expression": f'IF(MAX({t}[Grouped Flag]) = 1, "{AMBER}", IF({only}, "{RED}", IF(MAX({t}[{col(c + ' Flag')}]) = 1, "{RED}")))'})
+    measures.append({"name": f"Row colour ({table})", "expression": f'IF(MAX({t}[Grouped Flag]) = 1, "{AMBER}", IF({only}, "{RED}"))'})
     add("Compared", f"COUNTROWS({t})", "0")
     add("Differing", f'COUNTROWS(FILTER({t}, {t}[Status] <> "Match")) + 0', "0")
     return {"name": table, "columns": columns, "measures": measures,
@@ -214,10 +311,10 @@ def detail_table(table, name, title, box, df, labels, hidden):
     real = dict(zip("ABC", labels))
     shown = [c for c in df.columns if not c.endswith("Flag")
              and not (labels[2] in labels[:2] and c.startswith("C "))]    # no repeated column
-    fields = [(c, False, f"{real[c[0]]} {c[2:]}" if c[:2] in ("A ", "B ", "C ") else c) for c in shown]
+    fields = [(friendly(c, labels), False, friendly(c, labels)) for c in shown]
     highlight = [{"properties": {"backColor": {"solid": {"color": {"expr": {"Measure": {
         "Expression": {"SourceRef": {"Entity": table}}, "Property": f"{c[0] if c[:2] in ('A ', 'B ', 'C ') else 'Row'} colour ({table})"}}}}}},
-        "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}], "metadata": f"{table}.{c}"}}
+        "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}], "metadata": f"{table}.{friendly(c, labels)}"}}
         for c in shown]
     return visual(table, name, "tableEx", title, box, {"Values": fields},
                   {"values": highlight, "grid": [{"properties": {"textSize": lit("8D")}}],
@@ -251,6 +348,9 @@ def main():
     out = Path(OUTPUT_FOLDER)
     new = {"name": sheet,
            "Premium": compare(PREMIUM_BEDCAT_CSV, PREMIUM_POWERBI_CSV, PREMIUM_TOL, [0, 1, 2, 3]),     # columns A, B, C, D
+           "Raw": {f"{kind} {src} data": load_full(path) for kind, src, path in (
+               ("Premium", "BEDCAT", PREMIUM_BEDCAT_CSV), ("Premium", "PowerBI", PREMIUM_POWERBI_CSV),
+               ("Distribution", "BEDCAT", DIST_BEDCAT_CSV), ("Distribution", "PowerBI", DIST_POWERBI_CSV))},
            "Distribution": compare(DIST_BEDCAT_CSV, DIST_POWERBI_CSV, DIST_TOL, [0, 2, 3])}       # columns A, C, D (B is skipped)
 
     history = out / "dashboards.json"
@@ -274,6 +374,8 @@ def main():
             table, labels = f"{name} {kind}", data["labels"]
             if "Only Flag" not in df:                  # pages saved by the earlier version
                 df["Only Flag"] = 0
+            if "Grouped Flag" not in df:
+                df["Grouped Flag"] = 0
             tables.append(build_table(table, df, labels))
             key = f"p{len(pages)}_{i}"
             for j, (field, text) in enumerate((("Compared", "buckets compared"), ("Differing", "buckets differing"))):
@@ -289,6 +391,14 @@ def main():
             pages.append(page(len(pages) + 1, f"{name} tables", details))
         else:
             pages.append(page(len(pages) + 1, name, visuals + details))
+
+    for item in saved:
+        tables += [build_raw(f"{item['name']} {key}", data) for key, data in item.get("Raw", {}).items()]
+    for table, measure, dax in MY_MEASURES:
+        target = [t for t in tables if t["name"] == table]
+        if not target:
+            sys.exit(f"MY_MEASURES: no table called '{table}'. Tables: {', '.join(t['name'] for t in tables)}")
+        target[0]["measures"].append({"name": measure, "expression": dax})
 
     project = "PremiumDashboard"
     report, model = out / f"{project}.Report", out / f"{project}.SemanticModel"
