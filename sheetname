@@ -1037,6 +1037,25 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
             details="; ".join(f"Table {k + 1}: " + ", ".join(str(cols[i][0]) for i in ch["idxs"])
                               for k, ch in enumerate(chunks)))
 
+    def page_chunk(ch, a, b):
+        """The same column group, with widths taken only from rows a..b-1 (the rows of this page)."""
+        if sum(col_w[i] for i in ch["idxs"]) > doc.width:     # narrowed table: keep its widths
+            return ch
+        widths = []
+        for i, full in zip(ch["idxs"], ch["widths"]):
+            label, texts, _, std = cols[i]
+            longest_body = max((stringWidth(t, body_font, body_size) for t in set(texts[a:b])), default=0)
+            longest_word = max((stringWidth(w, head_font, head_size) for w in str(label).split()), default=0)
+            need = max(longest_body, longest_word) + 2 * PAD + 2
+            base = std if std else MIN_COL_WIDTH_PT
+            if len(fixed) >= COMPACT_FROM_FIXED_COLS:
+                base = min(base, COMPACT_COL_WIDTH_PT)
+            widths.append(min(full, max(base, need)))
+        heads = [(esc(cols[i][0]), *fit_header(cols[i][0], w, head_style))
+                 for i, w in zip(ch["idxs"], widths)]
+        head_h = max(cell_height(m, st, w, p) for (m, st, p), w in zip(heads, widths))
+        return dict(ch, widths=widths, heads=heads, head_h=head_h)
+
     def make_table(ch, a, b):
         data = [[paragraph(m, s) for m, s, _ in ch["heads"]]]
         for r in range(a, b):
@@ -1089,7 +1108,15 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
             if row_end <= row_start:
                 row_end = row_start + 1
 
-            for ch in chunks:
+            # widths for the rows of this page; a narrower header can be taller -> fewer rows
+            while True:
+                page = [page_chunk(ch, row_start, row_end) for ch in chunks]
+                if row_end - row_start <= 1 or all(
+                        c["head_h"] + sum(c["row_h"][row_start:row_end]) <= usable_height for c in page):
+                    break
+                row_end -= 1
+
+            for ch in page:
                 elements.append(make_table(ch, row_start, row_end))
                 elements.append(PageBreak())
 
