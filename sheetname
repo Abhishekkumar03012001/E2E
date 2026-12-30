@@ -55,6 +55,12 @@ STACK_GAP = 14
 # constant height. If the config sheet has no width for a column, this width (points) is used.
 MIN_COL_WIDTH_PT = 40
 
+# When a table has this many fixed columns (or more), a wide config column is narrowed to
+# COMPACT_COL_WIDTH_PT and its header wraps onto more lines, so more columns fit on the page.
+# A column never gets narrower than its longest value or longest header word.
+COMPACT_FROM_FIXED_COLS = 2
+COMPACT_COL_WIDTH_PT = 70
+
 # FONT_OPTION sizes 1..7 are converted to points with this map. A size above 7
 # is used directly as points.   (pt = 2*n + 6: 1 -> 8 pt, 2 -> 10 pt, 3 -> 12 pt)
 FONT_SIZE_MAP = {1: 8, 2: 10, 3: 12, 4: 14, 5: 16, 6: 18, 7: 20}
@@ -966,6 +972,11 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
         need = max(longest_body, longest_word) + 2 * PAD + 2
         base = std if std else MIN_COL_WIDTH_PT
         w = max(base, need)
+        if len(fixed) >= COMPACT_FROM_FIXED_COLS and base > COMPACT_COL_WIDTH_PT:
+            w = max(need, COMPACT_COL_WIDTH_PT)
+            if w < base - 0.5:
+                log("Column narrowed (header wraps)", label, f"{base:.0f} pt", f"{w:.0f} pt",
+                    details=f"{len(fixed)} fixed columns, so more columns fit on the page")
         col_w.append(w)
         if need > base + 0.5:
             log("Column widened (text longer than config width)", label,
