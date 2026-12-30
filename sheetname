@@ -73,7 +73,7 @@ HEADER_FONT_KEY = "B"     # column headers of the table
 FIXED_FACES = {"T": "Arial", "F": "Arial", "B": "Arial", "V": "Times New Roman"}
 
 # Column headers are this many points bigger than the cell values (a little bigger).
-HEADER_EXTRA_PT = 1
+HEADER_EXTRA_PT = 0.5
 
 # Fonts: True = use the real font files of this computer (Arial, Times New Roman,
 # Calibri, Verdana ...). False = only the built-in PDF fonts (Helvetica, Times, Courier).
@@ -894,6 +894,8 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
     stack_tables: Table_replacement_option = 2 -> if all split tables fit together
                   on ONE page, they are placed under each other on that page.
     layout: list that receives the layout changes (for the change log).
+    Returns the number of pages that belong to the same rows (these pages must stay
+    together in one PDF file).
     """
     if layout is None:
         layout = []
@@ -1090,11 +1092,12 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
         elements.append(Spacer(1, 1))
 
     doc.build(elements)
-    return layout
+    return 1 if stacked else max(1, len(chunks))
 
 
 def build_one(job):
-    """Worker: build one memname PDF in memory. Returns (bytes, page_count, replacement report, changes)."""
+    """Worker: build one memname PDF in memory.
+    Returns (bytes, page_count, replacement report, changes, pages per row block)."""
     register_fonts(job["fonts"])
     cols, report, changes = prepare_columns(job["df"], job["rules"], job["coverage"], job["digits"],
                                             job["decimals"], job.get("std_widths"),
@@ -1102,10 +1105,10 @@ def build_one(job):
     buf = io.BytesIO()
     drawer = make_page_drawer(job["titles"], job["footnotes"], job["page_cnt_title"], job["fonts"])
     layout = []
-    build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"], layout,
-              n_titles=max(1, sum(1 for t in job["titles"] if t)))
+    block = build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"], layout,
+                      n_titles=max(1, sum(1 for t in job["titles"] if t)))
     data = buf.getvalue()
-    return data, len(PdfReader(io.BytesIO(data)).pages), report, changes + layout
+    return data, len(PdfReader(io.BytesIO(data)).pages), report, changes + layout, block
 
 
 def fmt_time(seconds):
@@ -1139,7 +1142,7 @@ class Progress:
 
 
 def build_all(jobs, workers):
-    """jobs: {key: job}. Returns {key: (bytes, page_count, report)}."""
+    """jobs: {key: job}. Returns {key: result of build_one}."""
     keys = list(jobs)
     if not keys:
         return {}
@@ -1187,15 +1190,17 @@ def _size_of(segments):
 
 def split_into_parts(items, max_bytes):
     """
-    items: list of (memname, pdf_bytes, page_count) in order.
+    items: list of (memname, pdf_bytes, page_count, pages per row block) in order.
     Whole memname PDFs are kept together whenever possible; a single memname
-    PDF larger than the limit is split by pages.
+    PDF larger than the limit is split by pages, but only BETWEEN row blocks: all
+    column groups of the same rows stay in one file, even if that file gets bigger
+    than the limit.
     """
     parts = []
     current = []
     current_sum = 0          # sum of stand-alone sizes of the segments in 'current'
 
-    for memname, data, n_pages in items:
+    for memname, data, n_pages, block in items:
         seg = (memname, data, list(range(n_pages)))
         seg_size = _size_of([seg])
 
@@ -1214,13 +1219,14 @@ def split_into_parts(items, max_bytes):
             current, current_sum = [seg], seg_size
             continue
 
-        # too big even alone -> split by pages
+        # too big even alone -> split by pages, in whole row blocks
         idx = 0
         chunks = []
         while idx < n_pages:
             take = n_pages - idx
-            while take > 1 and _size_of([(memname, data, list(range(idx, idx + take)))]) > max_bytes:
-                take = max(1, int(take * 0.8)) if take > 5 else take - 1
+            while take > block and _size_of([(memname, data, list(range(idx, idx + take)))]) > max_bytes:
+                smaller = int(take * 0.8) if take > 5 else take - 1
+                take = max(block, smaller // block * block)
             chunks.append((memname, data, list(range(idx, idx + take))))
             idx += take
         for c in chunks[:-1]:
@@ -1939,7 +1945,7 @@ def generate_single_reports(input_file, config_file, output_folder,
     all_parts = []
     for group_no, (group_val, members) in enumerate(groups.items(), start=1):
         print(f" Merging group {group_no} of {len(groups)}: Group_Val = {group_val} ({len(members)} memname(s))")
-        items = [(memname, *built[key][:2]) for memname, key in members]
+        items = [(memname, *built[key][:2], built[key][4]) for memname, key in members]
         all_parts.extend(split_into_parts(items, max_bytes))
 
     # ---------- Step 4: write files, record page ranges ----------
@@ -2008,8 +2014,8 @@ def generate_single_reports(input_file, config_file, output_folder,
         })
 
     replaced = []
-    for key, (_, _, report, _) in built.items():
-        for r in report:
+    for key, result in built.items():
+        for r in result[2]:
             replaced.append({"MemName": jobs[key]["name"], **r})
 
     # change log: global settings first, then every memname in the order of the mapping sheet
