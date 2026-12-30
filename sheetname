@@ -8,6 +8,7 @@ import time
 import math
 import numbers
 import zipfile
+from itertools import accumulate
 import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -900,8 +901,8 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
     stack_tables: Table_replacement_option = 2 -> if all split tables fit together
                   on ONE page, they are placed under each other on that page.
     layout: list that receives the layout changes (for the change log).
-    Returns the number of pages that belong to the same rows (these pages must stay
-    together in one PDF file).
+    Returns a list: the number of pages of every block of rows (the pages of one block must
+    stay together in one PDF file).
     """
     if layout is None:
         layout = []
@@ -983,78 +984,63 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
                 f"{base:.0f} pt" + (" (config width)" if std else " (default width)"),
                 f"{w:.0f} pt", details="Width of the longest text in the column")
 
-    # ----- column chunks: as many columns as fit on the page, at most MAX_COLS -----
-    fixed_w = sum(col_w[i] for i in fixed)
-    if scrollable:
-        index_chunks, cur, cur_w = [], [], fixed_w
-        for i in scrollable:
-            if cur and (len(fixed) + len(cur) + 1 > MAX_COLS or cur_w + col_w[i] > doc.width + 0.01):
+    # ----- column groups are made for the rows of each page, from the widest value in THOSE rows -----
+    head_logged = set()
+    narrowed = []
+
+    def width_for(i, a, b):
+        label, texts, _, std = cols[i]
+        longest_body = max((stringWidth(t, body_font, body_size) for t in set(texts[a:b])), default=0)
+        longest_word = max((stringWidth(w, head_font, head_size) for w in str(label).split()), default=0)
+        need = max(longest_body, longest_word) + 2 * PAD + 2
+        base = std if std else MIN_COL_WIDTH_PT
+        if len(fixed) >= COMPACT_FROM_FIXED_COLS:
+            base = min(base, COMPACT_COL_WIDTH_PT)
+        return max(base, need)
+
+    def build_chunks(a, b):
+        """Column groups for rows a..b-1: as many columns as fit on the page, at most MAX_COLS."""
+        page_w = [width_for(i, a, b) for i in range(len(cols))]
+        fixed_w = sum(page_w[i] for i in fixed)
+        if scrollable:
+            index_chunks, cur, cur_w = [], [], fixed_w
+            for i in scrollable:
+                if cur and (len(fixed) + len(cur) + 1 > MAX_COLS or cur_w + page_w[i] > doc.width + 0.01):
+                    index_chunks.append(fixed + cur)
+                    cur, cur_w = [], fixed_w
+                cur.append(i)
+                cur_w += page_w[i]
+            if cur:
                 index_chunks.append(fixed + cur)
-                cur, cur_w = [], fixed_w
-            cur.append(i)
-            cur_w += col_w[i]
-        if cur:
-            index_chunks.append(fixed + cur)
-        balanced = balance_chunks(index_chunks, fixed, col_w, doc.width)
-        if balanced != index_chunks:
-            log("Columns balanced between column groups", "Non fixed columns",
-                ", ".join(str(len(c) - len(fixed)) for c in index_chunks),
-                ", ".join(str(len(c) - len(fixed)) for c in balanced),
-                details="The last group had only 1 non fixed column")
-            index_chunks = balanced
-    elif fixed:
-        index_chunks = [fixed]
-    else:
-        index_chunks = []
+            index_chunks = balance_chunks(index_chunks, fixed, page_w, doc.width)
+        elif fixed:
+            index_chunks = [fixed]
+        else:
+            index_chunks = []
 
-    chunks = []
-    narrowed = False
-    for idxs in index_chunks:
-        widths = [col_w[i] for i in idxs]
-        if sum(widths) > doc.width:         # cannot fit even alone: shrink, text wraps
-            f = doc.width / sum(widths)
-            widths = [w * f for w in widths]
-            narrowed = True
-        heads = []
-        for i, w in zip(idxs, widths):
-            style, pad = fit_header(cols[i][0], w, head_style)
-            if style is not head_style:
-                log("Header font reduced (one-word header too wide)", cols[i][0],
-                    f"{head_size:g} pt", f"{style.fontSize:g} pt")
-            heads.append((esc(cols[i][0]), style, pad))
-        head_h = max(cell_height(m, st, w, p) for (m, st, p), w in zip(heads, widths))
-        row_h = [
-            max(row_const, max(cell_height(esc(cols[i][1][r]), body_styles[i], w)
-                               for i, w in zip(idxs, widths)))
-            for r in range(n_rows)
-        ]
-        chunks.append({"idxs": idxs, "widths": widths, "heads": heads, "head_h": head_h, "row_h": row_h})
-
-    if narrowed:
-        log("Table narrowed to the page width", "Columns", details="Text is wrapped, rows can be taller")
-    if len(chunks) > 1:
-        log("Table split into column groups", "All columns", count=len(chunks),
-            details="; ".join(f"Table {k + 1}: " + ", ".join(str(cols[i][0]) for i in ch["idxs"])
-                              for k, ch in enumerate(chunks)))
-
-    def page_chunk(ch, a, b):
-        """The same column group, with widths taken only from rows a..b-1 (the rows of this page)."""
-        if sum(col_w[i] for i in ch["idxs"]) > doc.width:     # narrowed table: keep its widths
-            return ch
-        widths = []
-        for i, full in zip(ch["idxs"], ch["widths"]):
-            label, texts, _, std = cols[i]
-            longest_body = max((stringWidth(t, body_font, body_size) for t in set(texts[a:b])), default=0)
-            longest_word = max((stringWidth(w, head_font, head_size) for w in str(label).split()), default=0)
-            need = max(longest_body, longest_word) + 2 * PAD + 2
-            base = std if std else MIN_COL_WIDTH_PT
-            if len(fixed) >= COMPACT_FROM_FIXED_COLS:
-                base = min(base, COMPACT_COL_WIDTH_PT)
-            widths.append(min(full, max(base, need)))
-        heads = [(esc(cols[i][0]), *fit_header(cols[i][0], w, head_style))
-                 for i, w in zip(ch["idxs"], widths)]
-        head_h = max(cell_height(m, st, w, p) for (m, st, p), w in zip(heads, widths))
-        return dict(ch, widths=widths, heads=heads, head_h=head_h)
+        chunks = []
+        for idxs in index_chunks:
+            widths = [page_w[i] for i in idxs]
+            if sum(widths) > doc.width:         # cannot fit even alone: shrink, text wraps
+                f = doc.width / sum(widths)
+                widths = [w * f for w in widths]
+                narrowed.append(True)
+            heads = []
+            for i, w in zip(idxs, widths):
+                style, pad = fit_header(cols[i][0], w, head_style)
+                if style is not head_style and i not in head_logged:
+                    head_logged.add(i)
+                    log("Header font reduced (one-word header too wide)", cols[i][0],
+                        f"{head_size:g} pt", f"{style.fontSize:g} pt")
+                heads.append((esc(cols[i][0]), style, pad))
+            head_h = max(cell_height(m, st, w, p) for (m, st, p), w in zip(heads, widths))
+            row_h = {
+                r: max(row_const, max(cell_height(esc(cols[i][1][r]), body_styles[i], w)
+                                      for i, w in zip(idxs, widths)))
+                for r in range(a, b)
+            }
+            chunks.append({"idxs": idxs, "widths": widths, "heads": heads, "head_h": head_h, "row_h": row_h})
+        return chunks
 
     def make_table(ch, a, b):
         data = [[paragraph(m, s) for m, s, _ in ch["heads"]]]
@@ -1063,7 +1049,7 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
 
         table = Table(data,
                       colWidths=ch["widths"],
-                      rowHeights=[ch["head_h"]] + ch["row_h"][a:b],
+                      rowHeights=[ch["head_h"]] + [ch["row_h"][r] for r in range(a, b)],
                       hAlign="CENTER", splitByRow=1, repeatRows=1)
         table.setStyle(TABLE_STYLE)
         for k, (_, _, pad) in enumerate(ch["heads"]):
@@ -1074,68 +1060,81 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
                 ]))
         return table
 
-    def last_row_that_fits(ch, row_start):
+    def last_row_that_fits(ch, row_start, row_limit):
         total = ch["head_h"]
         row_end = row_start
-        while row_end < n_rows:
+        while row_end < row_limit:
             total += ch["row_h"][row_end]
             if total > usable_height:
                 break
             row_end += 1
         return row_end
 
+    def describe(chunks):
+        return "; ".join(f"Table {k + 1}: " + ", ".join(str(cols[i][0]) for i in ch["idxs"])
+                         for k, ch in enumerate(chunks))
+
+    blocks = []         # number of pages of every block of rows
+    first_groups = None
     stacked = False
-    if stack_tables and len(chunks) > 1:
-        total = sum(c["head_h"] + sum(c["row_h"]) for c in chunks) + STACK_GAP * (len(chunks) - 1)
-        if total <= usable_height:
-            for k, ch in enumerate(chunks):
-                if k:
-                    elements.append(Spacer(1, STACK_GAP))
-                elements.append(make_table(ch, 0, n_rows))
-            elements.append(PageBreak())
-            stacked = True
-            log("Tables placed under each other on one page", "All column groups", count=len(chunks),
-                details="Table_replacement_option = 2")
+    if stack_tables:
+        chunks = build_chunks(0, n_rows) if n_rows else []
+        if len(chunks) > 1:
+            total = (sum(c["head_h"] + sum(c["row_h"].values()) for c in chunks)
+                     + STACK_GAP * (len(chunks) - 1))
+            if total <= usable_height:
+                for k, ch in enumerate(chunks):
+                    if k:
+                        elements.append(Spacer(1, STACK_GAP))
+                    elements.append(make_table(ch, 0, n_rows))
+                elements.append(PageBreak())
+                stacked = True
+                blocks = [1]
+                log("Tables placed under each other on one page", "All column groups", count=len(chunks),
+                    details="Table_replacement_option = 2")
 
     if not stacked:
         row_start = 0
-        row_pages = 0
+        max_rows = max(1, int(usable_height // row_const))
         while row_start < n_rows:
-            row_end = n_rows
-            for ch in chunks:
-                row_end = min(row_end, last_row_that_fits(ch, row_start))
-
-            if row_end <= row_start:
-                row_end = row_start + 1
-
-            # widths for the rows of this page; a narrower header can be taller -> fewer rows
+            row_end = min(n_rows, row_start + max_rows)
             while True:
-                page = [page_chunk(ch, row_start, row_end) for ch in chunks]
-                if row_end - row_start <= 1 or all(
-                        c["head_h"] + sum(c["row_h"][row_start:row_end]) <= usable_height for c in page):
+                chunks = build_chunks(row_start, row_end)
+                fit = min([last_row_that_fits(ch, row_start, row_end) for ch in chunks], default=row_end)
+                fit = max(fit, row_start + 1)
+                if fit >= row_end:
                     break
-                row_end -= 1
+                row_end = fit       # fewer rows: widths and column groups are made again
 
-            for ch in page:
+            for ch in chunks:
                 elements.append(make_table(ch, row_start, row_end))
                 elements.append(PageBreak())
 
-            row_pages += 1
+            if first_groups is None:
+                first_groups = chunks
+            blocks.append(len(chunks))
             row_start = row_end
-        if row_pages > 1:
-            log("Rows split over several pages", "All rows", count=row_pages,
+        if len(blocks) > 1:
+            log("Rows split over several pages", "All rows", count=len(blocks),
                 details=f"{n_rows} rows, header row repeated on every page")
+        if first_groups and max(blocks) > 1:
+            log("Table split into column groups", "All columns", count=max(blocks),
+                details="First page: " + describe(first_groups) +
+                        ". Groups can differ on later pages (widths follow the rows of each page)")
+
+    if narrowed:
+        log("Table narrowed to the page width", "Columns", details="Text is wrapped, rows can be taller")
 
     if not elements:
         elements.append(Spacer(1, 1))
 
     doc.build(elements)
-    return 1 if stacked else max(1, len(chunks))
+    return blocks or [1]
 
 
 def build_one(job):
     """Worker: build one memname PDF in memory.
-    Returns (bytes, page_count, replacement report, changes, pages per row block)."""
+    Returns (bytes, page_count, replacement report, changes, pages of every row block)."""
     register_fonts(job["fonts"])
     cols, report, changes = prepare_columns(job["df"], job["rules"], job["coverage"], job["digits"],
                                             job["decimals"], job.get("std_widths"),
@@ -1143,10 +1142,10 @@ def build_one(job):
     buf = io.BytesIO()
     drawer = make_page_drawer(job["titles"], job["footnotes"], job["page_cnt_title"], job["fonts"])
     layout = []
-    block = build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"], layout,
+    blocks = build_pdf(buf, cols, drawer, job["fonts"], len(job["footnotes"]), job["stack"], layout,
                       n_titles=max(1, sum(1 for t in job["titles"] if t)))
     data = buf.getvalue()
-    return data, len(PdfReader(io.BytesIO(data)).pages), report, changes + layout, block
+    return data, len(PdfReader(io.BytesIO(data)).pages), report, changes + layout, blocks
 
 
 def fmt_time(seconds):
@@ -1228,7 +1227,7 @@ def _size_of(segments):
 
 def split_into_parts(items, max_bytes):
     """
-    items: list of (memname, pdf_bytes, page_count, pages per row block) in order.
+    items: list of (memname, pdf_bytes, page_count, pages of every row block) in order.
     Whole memname PDFs are kept together whenever possible; a single memname
     PDF larger than the limit is split by pages, but only BETWEEN row blocks: all
     column groups of the same rows stay in one file, even if that file gets bigger
@@ -1238,7 +1237,7 @@ def split_into_parts(items, max_bytes):
     current = []
     current_sum = 0          # sum of stand-alone sizes of the segments in 'current'
 
-    for memname, data, n_pages, block in items:
+    for memname, data, n_pages, blocks in items:
         seg = (memname, data, list(range(n_pages)))
         seg_size = _size_of([seg])
 
@@ -1258,15 +1257,17 @@ def split_into_parts(items, max_bytes):
             continue
 
         # too big even alone -> split by pages, in whole row blocks
-        idx = 0
+        ends = list(accumulate(blocks))     # page where every row block ends
+        first = idx = 0
         chunks = []
         while idx < n_pages:
-            take = n_pages - idx
-            while take > block and _size_of([(memname, data, list(range(idx, idx + take)))]) > max_bytes:
-                smaller = int(take * 0.8) if take > 5 else take - 1
-                take = max(block, smaller // block * block)
-            chunks.append((memname, data, list(range(idx, idx + take))))
-            idx += take
+            last = len(ends) - 1
+            while last > first and _size_of([(memname, data, list(range(idx, ends[last])))]) > max_bytes:
+                count = last - first + 1
+                last = first + (max(1, int(count * 0.8)) if count > 5 else count - 1) - 1
+            chunks.append((memname, data, list(range(idx, ends[last]))))
+            idx = ends[last]
+            first = last + 1
         for c in chunks[:-1]:
             parts.append([c])
         current = [chunks[-1]]
