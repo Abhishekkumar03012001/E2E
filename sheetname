@@ -54,6 +54,7 @@ STACK_GAP = 14
 # Column width = width of the column in the config sheet (standard width). The column becomes
 # wider only when its longest text (or its longest header word) needs more room. Rows have one
 # constant height. If the config sheet has no width for a column, this width (points) is used.
+# This is for FIXED columns. NON FIXED columns ignore the config width and only fit their text.
 MIN_COL_WIDTH_PT = 40
 
 # When a table has this many fixed columns (or more), a wide config column is narrowed to
@@ -967,7 +968,7 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
 
     # ----- column widths: standard width of the config, wider only if the text needs it -----
     col_w = []
-    for label, texts, _, std in cols:
+    for label, texts, is_fixed, std in cols:
         longest_body = max((stringWidth(t, body_font, body_size) for t in set(texts)), default=0)
         longest_word = max((stringWidth(w, head_font, head_size) for w in str(label).split()), default=0)
         need = max(longest_body, longest_word) + 2 * PAD + 2
@@ -978,6 +979,11 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
             if w < base - 0.5:
                 log("Column narrowed (header wraps)", label, f"{base:.0f} pt", f"{w:.0f} pt",
                     details=f"{len(fixed)} fixed columns, so more columns fit on the page")
+        if not is_fixed:
+            w = need
+            if need < base - 0.5:
+                log("Column narrowed (fits its text)", label, f"{base:.0f} pt", f"{need:.0f} pt",
+                    details="Non fixed columns are only as wide as the header word / values")
         col_w.append(w)
         if need > base + 0.5:
             log("Column widened (text longer than config width)", label,
@@ -993,6 +999,8 @@ def build_pdf(target, cols, drawer, fonts, n_footnotes, stack_tables, layout=Non
         longest_body = max((stringWidth(t, body_font, body_size) for t in set(texts[a:b])), default=0)
         longest_word = max((stringWidth(w, head_font, head_size) for w in str(label).split()), default=0)
         need = max(longest_body, longest_word) + 2 * PAD + 2
+        if not cols[i][2]:          # non fixed column: only as wide as its text needs
+            return need
         base = std if std else MIN_COL_WIDTH_PT
         if len(fixed) >= COMPACT_FROM_FIXED_COLS:
             base = min(base, COMPACT_COL_WIDTH_PT)
@@ -1798,7 +1806,7 @@ def generate_single_reports(input_file, config_file, output_folder,
          details="Whole numbers of the config stay whole, decimal numbers get the decimals, "
                  "more digits than allowed -> exponential, values below -10 -> 'No information'")
     note(ALL, "Table layout", "All tables", "", f"Max {MAX_COLS} columns per table",
-         details="Constant row height; column width = config column width, wider when the longest text needs it")
+         details="Constant row height; fixed columns follow the config width, non fixed columns fit their text")
     note(ALL, "Text alignment", "Table values", "", "Fixed columns left, non fixed columns right",
          details="Column headers stay centred")
 
